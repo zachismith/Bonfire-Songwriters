@@ -3,7 +3,7 @@
 // separate stores so listing projects never loads audio into memory.
 
 const DB_NAME = 'bonfire-songwriters';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise;
 
@@ -21,6 +21,13 @@ function open() {
         const s = db.createObjectStore('media', { keyPath: 'id' });
         s.createIndex('projectId', 'projectId');
       }
+      // v2: version history, collections and setlists.
+      if (!db.objectStoreNames.contains('versions')) {
+        const s = db.createObjectStore('versions', { keyPath: 'id' });
+        s.createIndex('projectId', 'projectId');
+      }
+      if (!db.objectStoreNames.contains('collections')) db.createObjectStore('collections', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('setlists')) db.createObjectStore('setlists', { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -66,18 +73,40 @@ export function newProject(fields = {}) {
     chart: '',
     lyrics: '',
     notes: '',
+    status: 'idea',
+    statusHistory: [{ status: 'idea', at: now }],
+    collectionIds: [],
     createdAt: now,
     updatedAt: now,
     ...fields,
   };
 }
 
-export async function listProjects() {
-  const all = await tx('projects', 'readonly', (s) => req2p(s.getAll()));
-  return all.sort((a, b) => b.updatedAt - a.updatedAt);
+/** Fill in fields added after a project was first saved (older projects, imported backups). */
+export function withDefaults(p) {
+  if (!p) return p;
+  if (!p.status) {
+    p.status = (p.chart || p.lyrics || '').trim() ? 'writing' : 'idea';
+    p.statusHistory = [{ status: p.status, at: p.createdAt || Date.now() }];
+  }
+  p.statusHistory ??= [];
+  p.collectionIds ??= [];
+  return p;
 }
 
-export const getProject = (id) => tx('projects', 'readonly', (s) => req2p(s.get(id)));
+export function setStatus(project, status) {
+  if (project.status === status) return project;
+  project.status = status;
+  project.statusHistory = [...(project.statusHistory || []), { status, at: Date.now() }];
+  return project;
+}
+
+export async function listProjects() {
+  const all = await tx('projects', 'readonly', (s) => req2p(s.getAll()));
+  return all.map(withDefaults).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export const getProject = (id) => tx('projects', 'readonly', (s) => req2p(s.get(id))).then(withDefaults);
 
 export function saveProject(project, { touch = true } = {}) {
   if (touch) project.updatedAt = Date.now();
@@ -87,6 +116,8 @@ export function saveProject(project, { touch = true } = {}) {
 export async function deleteProject(id) {
   const media = await listMedia(id);
   await tx('media', 'readwrite', (s) => Promise.all(media.map((m) => req2p(s.delete(m.id)))));
+  const versions = await tx('versions', 'readonly', (s) => req2p(s.index('projectId').getAllKeys(id)));
+  await tx('versions', 'readwrite', (s) => Promise.all(versions.map((k) => req2p(s.delete(k)))));
   await tx('projects', 'readwrite', (s) => req2p(s.delete(id)));
 }
 
@@ -151,6 +182,43 @@ async function touchProject(id) {
   if (p) await saveProject(p);
 }
 
+// ---------- Collections ----------
+// { id, name, color, createdAt }. Membership lives on the project (project.collectionIds).
+
+export const COLLECTION_COLORS = ['#e2562b', '#f29a2e', '#d4a017', '#5a9e6f', '#3b82c4', '#8b5cf6', '#c2417a', '#7a6656'];
+
+export async function listCollections() {
+  const all = await tx('collections', 'readonly', (s) => req2p(s.getAll()));
+  return all.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export const getCollection = (id) => tx('collections', 'readonly', (s) => req2p(s.get(id)));
+
+export async function saveCollection(fields) {
+  const existing = fields.id ? await getCollection(fields.id) : null;
+  const count = (await listCollections()).length;
+  const c = {
+    id: uid(),
+    name: 'New collection',
+    color: COLLECTION_COLORS[count % COLLECTION_COLORS.length],
+    createdAt: Date.now(),
+    ...existing,
+    ...fields,
+  };
+  await tx('collections', 'readwrite', (s) => req2p(s.put(c)));
+  return c;
+}
+
+export async function deleteCollection(id) {
+  for (const p of await listProjects()) {
+    if (p.collectionIds.includes(id)) {
+      p.collectionIds = p.collectionIds.filter((c) => c !== id);
+      await saveProject(p, { touch: false });
+    }
+  }
+  await tx('collections', 'readwrite', (s) => req2p(s.delete(id)));
+}
+
 // ---------- Backup: export / import a project as a single JSON file ----------
 
 const blobToDataURL = (blob) =>
@@ -171,15 +239,26 @@ export async function exportProjects(ids) {
     );
     projects.push({ project, media });
   }
-  return { app: 'bonfire-songwriters', version: 1, exportedAt: new Date().toISOString(), projects };
+  const used = new Set(projects.flatMap(({ project }) => project.collectionIds || []));
+  const collections = (await listCollections()).filter((c) => used.has(c.id));
+  return { app: 'bonfire-songwriters', version: 2, exportedAt: new Date().toISOString(), projects, collections };
 }
 
 export async function importBackup(json) {
   if (json?.app !== 'bonfire-songwriters' || !Array.isArray(json.projects)) {
     throw new Error('This file is not a Bonfire Songwriters backup.');
   }
+  // Collections are matched by id, then by name, so re-importing doesn't create duplicates.
+  const collectionMap = {};
+  const existingCollections = await listCollections();
+  for (const c of json.collections || []) {
+    const match = existingCollections.find((e) => e.id === c.id) || existingCollections.find((e) => e.name === c.name);
+    collectionMap[c.id] = match ? match.id : (await saveCollection(c)).id;
+  }
   let count = 0;
-  for (const { project, media = [] } of json.projects) {
+  for (const { project: rawProject, media = [] } of json.projects) {
+    const project = withDefaults({ ...rawProject });
+    project.collectionIds = project.collectionIds.map((id) => collectionMap[id]).filter(Boolean);
     const existing = await getProject(project.id);
     // Never overwrite an existing project silently: import as a copy instead.
     const p = existing ? { ...project, id: uid(), title: project.title + ' (imported)' } : project;
