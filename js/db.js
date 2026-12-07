@@ -76,6 +76,7 @@ export function newProject(fields = {}) {
     status: 'idea',
     statusHistory: [{ status: 'idea', at: now }],
     collectionIds: [],
+    alternates: [],
     createdAt: now,
     updatedAt: now,
     ...fields,
@@ -91,6 +92,7 @@ export function withDefaults(p) {
   }
   p.statusHistory ??= [];
   p.collectionIds ??= [];
+  p.alternates ??= [];
   return p;
 }
 
@@ -180,6 +182,31 @@ export async function deleteMedia(id) {
 async function touchProject(id) {
   const p = await getProject(id);
   if (p) await saveProject(p);
+}
+
+// ---------- Version history ----------
+// { id, projectId, createdAt, label, auto, data } — see versions.js for what `data` holds.
+
+export async function addVersion(projectId, data, { label = '', auto = false } = {}) {
+  const v = { id: uid(), projectId, createdAt: Date.now(), label, auto, data };
+  await tx('versions', 'readwrite', (s) => req2p(s.put(v)));
+  return v;
+}
+
+export async function listVersions(projectId) {
+  const all = await tx('versions', 'readonly', (s) => req2p(s.index('projectId').getAll(projectId)));
+  return all.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export const deleteVersions = (ids) =>
+  tx('versions', 'readwrite', (s) => Promise.all(ids.map((id) => req2p(s.delete(id)))));
+
+export async function renameVersion(id, label) {
+  const v = await tx('versions', 'readonly', (s) => req2p(s.get(id)));
+  if (!v) return;
+  v.label = label;
+  v.auto = false; // naming a version keeps it forever
+  await tx('versions', 'readwrite', (s) => req2p(s.put(v)));
 }
 
 // ---------- Collections ----------

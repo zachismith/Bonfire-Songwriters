@@ -110,6 +110,34 @@
     </form>
   </dialog>
 
+  <dialog id="alt-dialog" class="dialog">
+    <h2>Alternate lines</h2>
+    <p class="muted small">Current line</p>
+    <p id="alt-main" class="alt-current"></p>
+    <ul id="alt-options" class="alt-options"></ul>
+    <form id="alt-add-form" class="alt-add">
+      <label class="muted small" for="alt-input">Add an alternate (chords in [brackets] work too)</label>
+      <div class="alt-add-row">
+        <input id="alt-input" autocomplete="off" spellcheck="true">
+        <button class="btn btn-primary">Add</button>
+      </div>
+    </form>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>Done</button>
+    </div>
+  </dialog>
+
+  <dialog id="history-dialog" class="dialog drawer">
+    <div class="drawer-head">
+      <h2>Version history</h2>
+      <button type="button" class="btn btn-icon btn-ghost" data-close aria-label="Close">✕</button>
+    </div>
+    <div class="history-layout">
+      <ul id="history-list" class="history-list"></ul>
+      <div id="history-detail" class="history-detail"></div>
+    </div>
+  </dialog>
+
   <dialog id="settings-dialog" class="dialog">
     <form method="dialog">
       <h2>Settings</h2>
