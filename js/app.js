@@ -1,0 +1,1071 @@
+import * as db from './db.js';
+import {
+  KEYS, parseChart, transposeSource, transposeKey, keyUsesFlats, toNashville, semitonesBetween,
+} from './chords.js';
+import { startRecording, recordingSupported, MAX_SECONDS, extensionFor } from './recorder.js';
+
+// ---------------------------------------------------------------- helpers
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const view = $('#view');
+
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+const fmtTime = (secs) => {
+  const s = Math.max(0, Math.floor(secs || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+const fmtSize = (bytes) => {
+  if (bytes == null) return '';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < u.length - 1) (n /= 1024), i++;
+  return `${n.toFixed(n < 10 && i ? 1 : 0)} ${u[i]}`;
+};
+
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+function timeAgo(ts) {
+  const diff = (ts - Date.now()) / 1000;
+  const units = [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]];
+  for (const [unit, secs] of units) if (Math.abs(diff) >= secs) return rtf.format(Math.round(diff / secs), unit);
+  return 'just now';
+}
+
+const dateLabel = (ts) =>
+  new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+function toast(message, { error = false } = {}) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (error ? ' toast-error' : '');
+  el.setAttribute('role', 'status');
+  el.textContent = message;
+  $('#toasts').append(el);
+  setTimeout(() => el.classList.add('toast-out'), 2800);
+  setTimeout(() => el.remove(), 3300);
+}
+
+function download(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const safeName = (s) => String(s || 'untitled').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'untitled';
+
+// Object URLs created for the current view; revoked on navigation.
+let objectUrls = [];
+const blobUrl = (blob) => {
+  const u = URL.createObjectURL(blob);
+  objectUrls.push(u);
+  return u;
+};
+const releaseUrls = () => {
+  objectUrls.forEach((u) => URL.revokeObjectURL(u));
+  objectUrls = [];
+};
+
+// ---------------------------------------------------------------- settings & theme
+
+const SETTINGS_KEY = 'bonfire.settings';
+const settings = Object.assign(
+  { theme: 'system', spelling: 'auto', fontSize: 18, nashville: false },
+  JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'),
+);
+const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const dark = settings.theme === 'dark' || (settings.theme === 'system' && systemDark.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  $('meta[name="theme-color"]').setAttribute('content', dark ? '#17110d' : '#fbf6ee');
+  const btn = $('#theme-toggle');
+  btn.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode');
+  btn.title = btn.getAttribute('aria-label');
+}
+systemDark.addEventListener('change', applyTheme);
+$('#theme-toggle').addEventListener('click', () => {
+  settings.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  saveSettings();
+  applyTheme();
+});
+applyTheme();
+
+// ---------------------------------------------------------------- icons
+
+const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+
+// ---------------------------------------------------------------- routing
+
+let cleanupView = null;
+
+async function route() {
+  if (cleanupView) await cleanupView();
+  cleanupView = null;
+  view.onclick = null;
+  releaseUrls();
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  window.scrollTo(0, 0);
+  try {
+    if (parts[0] === 'p' && parts[1]) {
+      const project = await db.getProject(decodeURIComponent(parts[1]));
+      if (!project) return renderNotFound();
+      if (parts[2] === 'view') return renderChartView(project);
+      return renderProject(project, parts[2] || 'chart');
+    }
+    return renderHome();
+  } catch (err) {
+    console.error(err);
+    view.innerHTML = `<div class="empty"><h2>Something went wrong</h2><p>${esc(err.message)}</p><a class="btn" href="#/">Back home</a></div>`;
+  }
+}
+window.addEventListener('hashchange', route);
+
+function renderNotFound() {
+  view.innerHTML = `<div class="empty"><div class="empty-art">${icon('ember')}</div><h2>That project burned out</h2><p>We couldn't find it. It may have been deleted.</p><a class="btn btn-primary" href="#/">Back to the fire</a></div>`;
+}
+
+// ---------------------------------------------------------------- home
+
+async function renderHome() {
+  document.title = 'Bonfire Songwriters';
+  const [projects, counts] = await Promise.all([db.listProjects(), db.mediaCounts()]);
+
+  view.innerHTML = `
+    <section class="hero">
+      <div class="hero-text">
+        <p class="eyebrow">Gather round</p>
+        <h1>What are we writing tonight?</h1>
+        <p class="lede">Chord charts, lyrics, voice memos and recordings — every spark of a song in one place.</p>
+      </div>
+      <div class="hero-actions">
+        <button class="btn btn-primary btn-lg" data-action="new">${icon('plus')} New project</button>
+        <button class="btn btn-lg" data-action="quick-memo">${icon('mic')} Quick voice memo</button>
+        <button class="btn btn-lg" data-action="upload">${icon('upload')} Upload files</button>
+      </div>
+    </section>
+
+    <section class="recent">
+      <div class="section-head">
+        <h2>Recent projects</h2>
+        ${projects.length ? `<label class="search">${icon('search')}<input type="search" id="search" placeholder="Search songs, keys, tags, lyrics…" aria-label="Search projects"></label>` : ''}
+      </div>
+      <div id="project-grid" class="project-grid"></div>
+    </section>`;
+
+  const grid = $('#project-grid');
+  const draw = (q = '') => {
+    const needle = q.trim().toLowerCase();
+    const list = needle
+      ? projects.filter((p) =>
+          [p.title, p.artist, p.key, (p.tags || []).join(' '), p.chart, p.lyrics].join(' ').toLowerCase().includes(needle),
+        )
+      : projects;
+    if (!projects.length) {
+      grid.innerHTML = `
+        <div class="empty empty-wide">
+          <div class="empty-art">${icon('flame')}</div>
+          <h3>The fire's ready — no songs yet</h3>
+          <p>Start a new project, capture a quick voice memo, or upload files you already have.</p>
+        </div>`;
+      return;
+    }
+    if (!list.length) {
+      grid.innerHTML = `<p class="muted">No projects match “${esc(q)}”.</p>`;
+      return;
+    }
+    grid.innerHTML = list.map((p) => projectCard(p, counts[p.id])).join('');
+  };
+  draw();
+  $('#search')?.addEventListener('input', (e) => draw(e.target.value));
+
+  view.onclick = async (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    switch (btn.dataset.action) {
+      case 'new': {
+        const p = await db.saveProject(db.newProject());
+        location.hash = `#/p/${p.id}/chart`;
+        sessionStorage.setItem('bonfire.focusTitle', p.id);
+        break;
+      }
+      case 'quick-memo': {
+        const p = await db.saveProject(db.newProject({ title: `Idea — ${dateLabel(Date.now())}` }));
+        sessionStorage.setItem('bonfire.autoRecord', p.id);
+        location.hash = `#/p/${p.id}/memos`;
+        break;
+      }
+      case 'upload':
+        openUploadDialog(projects, id);
+        break;
+    }
+  };
+}
+
+function projectCard(p, c = {}) {
+  const preview = (p.lyrics || p.chart || '')
+    .split('\n')
+    .map((l) => l.replace(/\[[^\]]*\]|\{[^}]*\}/g, '').trim())
+    .find((l) => l && !/^#/.test(l));
+  return `
+    <article class="card project-card">
+      <a class="card-main" href="#/p/${esc(p.id)}/chart" aria-label="Continue editing ${esc(p.title)}">
+        <div class="card-top">
+          <h3>${esc(p.title || 'Untitled Song')}</h3>
+          ${p.key ? `<span class="key-badge" title="Key">${esc(p.key)}</span>` : ''}
+        </div>
+        ${p.artist ? `<p class="muted small">${esc(p.artist)}</p>` : ''}
+        <p class="preview">${preview ? esc(preview) : '<span class="muted">No lyrics yet</span>'}</p>
+        <div class="card-meta">
+          <span title="Last edited">${icon('clock')} ${esc(timeAgo(p.updatedAt))}</span>
+          ${c.memo ? `<span>${icon('mic')} ${c.memo}</span>` : ''}
+          ${c.file ? `<span>${icon('file')} ${c.file}</span>` : ''}
+          ${(p.tags || []).slice(0, 3).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
+        </div>
+      </a>
+      <div class="card-actions">
+        <a class="btn btn-sm" href="#/p/${esc(p.id)}/chart">${icon('edit')} Continue</a>
+        <a class="btn btn-sm" href="#/p/${esc(p.id)}/view">${icon('music')} Chart</a>
+        <button class="btn btn-sm" data-action="upload" data-id="${esc(p.id)}">${icon('upload')} Upload</button>
+      </div>
+    </article>`;
+}
+
+// ---------------------------------------------------------------- upload dialog (home)
+
+function openUploadDialog(projects, preselectId) {
+  const dlg = $('#upload-dialog');
+  const select = $('#upload-project', dlg);
+  select.innerHTML =
+    `<option value="__new">➕ New project</option>` +
+    projects.map((p) => `<option value="${esc(p.id)}">${esc(p.title)}</option>`).join('');
+  select.value = preselectId || (projects[0]?.id ?? '__new');
+  const input = $('#upload-input', dlg);
+  const list = $('#upload-list', dlg);
+  input.value = '';
+  list.innerHTML = '';
+  let files = [];
+  const show = () => {
+    list.innerHTML = files.map((f) => `<li>${icon(fileIcon(f.type, f.name))} ${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span></li>`).join('');
+    $('#upload-go', dlg).disabled = !files.length;
+  };
+  input.onchange = () => {
+    files = [...input.files];
+    show();
+  };
+  bindDropZone($('.dropzone', dlg), (dropped) => {
+    files = dropped;
+    show();
+  });
+  $('#upload-go', dlg).disabled = true;
+  $('#upload-go', dlg).onclick = async (e) => {
+    e.preventDefault();
+    let projectId = select.value;
+    if (projectId === '__new') {
+      const title = files[0].name.replace(/\.[^.]+$/, '');
+      projectId = (await db.saveProject(db.newProject({ title }))).id;
+    }
+    await uploadFiles(projectId, files);
+    dlg.close();
+    const target = `#/p/${projectId}/files`;
+    if (location.hash === target) route();
+    else location.hash = target;
+  };
+  dlg.showModal();
+}
+
+function bindDropZone(zone, onFiles) {
+  zone.ondragover = (e) => {
+    e.preventDefault();
+    zone.classList.add('dragging');
+  };
+  zone.ondragleave = () => zone.classList.remove('dragging');
+  zone.ondrop = (e) => {
+    e.preventDefault();
+    zone.classList.remove('dragging');
+    const files = [...(e.dataTransfer?.files || [])];
+    if (files.length) onFiles(files);
+  };
+}
+
+const TEXT_CHART_RE = /\.(txt|cho|chopro|chordpro|crd|pro|chord)$/i;
+const isTextChart = (name, type) => TEXT_CHART_RE.test(name) || type === 'text/plain';
+
+async function uploadFiles(projectId, files) {
+  let n = 0;
+  for (const f of files) {
+    await db.addMedia(projectId, { kind: 'file', name: f.name, blob: f });
+    n++;
+  }
+  // If the project has no chart yet, a single uploaded chart file becomes the chart.
+  const charts = files.filter((f) => isTextChart(f.name, f.type));
+  if (charts.length === 1) {
+    const p = await db.getProject(projectId);
+    if (p && !p.chart.trim()) {
+      p.chart = await charts[0].text();
+      const meta = parseChart(p.chart).meta;
+      if (meta.key) p.key = meta.key;
+      if (meta.title && /^Untitled|^Idea —/.test(p.title)) p.title = meta.title;
+      await db.saveProject(p);
+      toast(`Loaded “${charts[0].name}” as the chord chart`);
+    }
+  }
+  toast(`Uploaded ${n} file${n === 1 ? '' : 's'}`);
+}
+
+function fileIcon(type = '', name = '') {
+  if (type.startsWith('audio/')) return 'audio';
+  if (type.startsWith('image/')) return 'image';
+  if (type.startsWith('video/')) return 'video';
+  if (isTextChart(name, type)) return 'music';
+  return 'file';
+}
+
+// ---------------------------------------------------------------- project editor
+
+const TABS = [
+  ['chart', 'Chord chart', 'music'],
+  ['lyrics', 'Lyrics & notes', 'edit'],
+  ['memos', 'Voice memos', 'mic'],
+  ['files', 'Files', 'file'],
+];
+
+async function renderProject(project, tab) {
+  if (!TABS.some(([t]) => t === tab)) tab = 'chart';
+  document.title = `${project.title} · Bonfire Songwriters`;
+
+  let saveTimer;
+  let dirty = false;
+  const statusEl = () => $('#save-status');
+  const save = async () => {
+    clearTimeout(saveTimer);
+    if (!dirty) return;
+    dirty = false;
+    await db.saveProject(project);
+    const s = statusEl();
+    if (s) s.textContent = 'Saved';
+  };
+  const scheduleSave = () => {
+    dirty = true;
+    const s = statusEl();
+    if (s) s.textContent = 'Saving…';
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, 600);
+  };
+  const flushOnHide = () => document.visibilityState === 'hidden' && save();
+  document.addEventListener('visibilitychange', flushOnHide);
+  window.addEventListener('beforeunload', save);
+
+  let tabCleanup = null;
+  cleanupView = async () => {
+    document.removeEventListener('visibilitychange', flushOnHide);
+    window.removeEventListener('beforeunload', save);
+    if (tabCleanup) await tabCleanup();
+    await save();
+  };
+
+  view.innerHTML = `
+    <div class="project-head">
+      <a class="back" href="#/">${icon('back')} All projects</a>
+      <div class="title-row">
+        <input id="p-title" class="title-input" value="${esc(project.title)}" aria-label="Song title" placeholder="Song title">
+        <div class="title-actions">
+          <span id="save-status" class="muted small" aria-live="polite">Saved</span>
+          <a class="btn btn-primary" href="#/p/${esc(project.id)}/view">${icon('music')} View chart</a>
+          <details class="menu">
+            <summary class="btn btn-icon" aria-label="More actions">${icon('more')}</summary>
+            <div class="menu-list">
+              <button data-act="export">${icon('download')} Export project backup</button>
+              <button data-act="export-chart">${icon('file')} Download chart (.chordpro)</button>
+              <button data-act="duplicate">${icon('copy')} Duplicate</button>
+              <button data-act="delete" class="danger">${icon('trash')} Delete project</button>
+            </div>
+          </details>
+        </div>
+      </div>
+      <div class="meta-row">
+        <label>Writers / artist<input id="p-artist" value="${esc(project.artist)}" placeholder="Who wrote it?"></label>
+        <label>Key<select id="p-key">${KEYS.flatMap((k) => [k, k + 'm']).map((k) => `<option ${k === project.key ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
+        <label>Tempo<input id="p-tempo" value="${esc(project.tempo)}" inputmode="numeric" placeholder="BPM" class="w-sm"></label>
+        <label>Time<input id="p-time" value="${esc(project.timeSignature)}" placeholder="4/4" class="w-sm"></label>
+        <label>Capo<input id="p-capo" type="number" min="0" max="11" value="${esc(project.capo || 0)}" class="w-sm"></label>
+        <label class="grow">Tags<input id="p-tags" value="${esc((project.tags || []).join(', '))}" placeholder="worship, ballad, co-write"></label>
+      </div>
+      <nav class="tabs" role="tablist">
+        ${TABS.map(([t, label, ic]) => `<a role="tab" class="tab ${t === tab ? 'active' : ''}" aria-selected="${t === tab}" href="#/p/${esc(project.id)}/${t}">${icon(ic)}<span>${label}</span></a>`).join('')}
+      </nav>
+    </div>
+    <div id="tab-body" class="tab-body"></div>`;
+
+  const titleInput = $('#p-title');
+  if (sessionStorage.getItem('bonfire.focusTitle') === project.id) {
+    sessionStorage.removeItem('bonfire.focusTitle');
+    titleInput.focus();
+    titleInput.select();
+  }
+  titleInput.addEventListener('input', () => {
+    project.title = titleInput.value || 'Untitled Song';
+    document.title = `${project.title} · Bonfire Songwriters`;
+    scheduleSave();
+  });
+  const bind = (id, field, transform = (v) => v) =>
+    $(id).addEventListener('input', (e) => {
+      project[field] = transform(e.target.value);
+      scheduleSave();
+    });
+  bind('#p-artist', 'artist');
+  bind('#p-tempo', 'tempo');
+  bind('#p-time', 'timeSignature');
+  bind('#p-capo', 'capo', (v) => Math.max(0, Math.min(11, parseInt(v, 10) || 0)));
+  bind('#p-tags', 'tags', (v) => v.split(',').map((t) => t.trim()).filter(Boolean));
+  $('#p-key').addEventListener('change', (e) => {
+    project.key = e.target.value;
+    scheduleSave();
+    $('#tab-body').dispatchEvent(new CustomEvent('keychange'));
+  });
+
+  $('.menu-list').addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+    e.target.closest('details').open = false;
+    await save();
+    if (act === 'export') {
+      const data = await db.exportProjects([project.id]);
+      download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `${safeName(project.title)}.bonfire.json`);
+    } else if (act === 'export-chart') {
+      const head = `{title: ${project.title}}\n${project.artist ? `{artist: ${project.artist}}\n` : ''}{key: ${project.key}}\n`;
+      const body = /\{\s*title\s*:/i.test(project.chart) ? project.chart : head + '\n' + project.chart;
+      download(new Blob([body], { type: 'text/plain' }), `${safeName(project.title)}.chordpro`);
+    } else if (act === 'duplicate') {
+      const copy = db.newProject({ ...project, id: undefined, createdAt: undefined, title: project.title + ' (copy)' });
+      copy.id = db.uid();
+      copy.createdAt = Date.now();
+      await db.saveProject(copy);
+      toast('Duplicated (text only — memos and files stay with the original)');
+      location.hash = `#/p/${copy.id}/chart`;
+    } else if (act === 'delete') {
+      if (!confirm(`Delete “${project.title}” and all its memos and files? This can't be undone.`)) return;
+      dirty = false;
+      await db.deleteProject(project.id);
+      toast('Project deleted');
+      location.hash = '#/';
+    }
+  });
+
+  const body = $('#tab-body');
+  const ctx = { project, scheduleSave, save, body };
+  if (tab === 'chart') tabCleanup = renderChartEditor(ctx);
+  else if (tab === 'lyrics') tabCleanup = renderLyrics(ctx);
+  else if (tab === 'memos') tabCleanup = await renderMemos(ctx);
+  else if (tab === 'files') tabCleanup = await renderFiles(ctx);
+}
+
+// ---------------------------------------------------------------- chart rendering
+
+const SAMPLE_CHART = `# Verse 1
+[G]Embers in the [D/F#]dark, a [Em]spark between us
+[C]Singing till the [G]morning [D]light
+
+# Chorus
+[C]Gather round the [G]fire
+[D]Lift your voices [Em]higher
+[C]Every song a [G]prayer we [D]bring`;
+
+function chartHTML(source, { steps = 0, key, spelling = 'auto', nashville = false, lyricsOnly = false } = {}) {
+  const targetKey = transposeKey(key, steps);
+  const useFlats = spelling === 'flats' || (spelling === 'auto' && keyUsesFlats(targetKey));
+  const transposed = transposeSource(source, steps, useFlats);
+  const { sections } = parseChart(transposed);
+  if (!sections.length) return '<p class="muted chart-empty">Nothing here yet — start typing in the editor.</p>';
+
+  const chordLabel = (c) => (nashville ? toNashville(c, targetKey) : c);
+  return sections
+    .map(
+      (s) => `
+      <section class="chart-section">
+        ${s.name ? `<h4 class="section-name">${esc(s.name)}</h4>` : ''}
+        ${s.lines
+          .map((l) => {
+            if (l.type === 'blank') return '<div class="chart-blank"></div>';
+            if (l.type === 'comment') return `<div class="chart-comment">${esc(l.text)}</div>`;
+            const hasChords = !lyricsOnly && l.segments.some((sg) => sg.chord);
+            if (!hasChords) {
+              const text = l.segments.map((sg) => sg.text).join('');
+              if (lyricsOnly && !text.trim()) return '';
+              return `<div class="chart-line">${esc(text)}</div>`;
+            }
+            const onlyChords = l.segments.every((sg) => !sg.text.trim());
+            return `<div class="chart-line has-chords${onlyChords ? ' chords-only' : ''}">${l.segments
+              .map(
+                (sg) =>
+                  `<span class="seg"><span class="chord">${sg.chord ? esc(chordLabel(sg.chord)) : ''}</span><span class="lyric">${esc(sg.text) || '&nbsp;'}</span></span>`,
+              )
+              .join('')}</div>`;
+          })
+          .join('')}
+      </section>`,
+    )
+    .join('');
+}
+
+// ---------------------------------------------------------------- tab: chart editor
+
+function renderChartEditor({ project, scheduleSave, body }) {
+  body.innerHTML = `
+    <div class="editor-toolbar">
+      <div class="btn-group" role="group" aria-label="Insert section">
+        ${['Intro', 'Verse', 'Pre-Chorus', 'Chorus', 'Bridge', 'Tag', 'Outro'].map((s) => `<button class="btn btn-sm" data-section="${s}">+ ${s}</button>`).join('')}
+      </div>
+      <div class="btn-group" role="group" aria-label="Transpose chart text">
+        <span class="muted small">Transpose text</span>
+        <button class="btn btn-sm btn-icon" data-shift="-1" aria-label="Transpose down a half step">−</button>
+        <button class="btn btn-sm btn-icon" data-shift="1" aria-label="Transpose up a half step">+</button>
+      </div>
+      <button class="btn btn-sm btn-ghost" id="toggle-help">${icon('help')} Format help</button>
+      <button class="btn btn-sm btn-ghost only-mobile" id="toggle-preview">${icon('eye')} Preview</button>
+    </div>
+    <div id="format-help" class="format-help" hidden>
+      <p><strong>Write chords in brackets right before the syllable:</strong> <code>[G]Amazing [C]grace</code></p>
+      <p><strong>Start a section</strong> with <code># Verse 1</code>, <code>[Chorus]</code>, <code>Bridge:</code> or ChordPro <code>{soc}</code> / <code>{c: Chorus}</code>.</p>
+      <p><strong>Pasting a chart with chords on their own line above the lyrics?</strong> That works too — it's converted automatically.</p>
+      <p>ChordPro tags like <code>{title: }</code>, <code>{key: }</code> and <code>{comment: }</code> are supported.</p>
+    </div>
+    <div class="editor-split">
+      <textarea id="chart-src" class="chart-src" spellcheck="false" aria-label="Chord chart source" placeholder="${esc(SAMPLE_CHART)}"></textarea>
+      <div class="chart-preview-wrap">
+        <div class="preview-label muted small">Preview · Key of <span id="preview-key"></span></div>
+        <div id="chart-preview" class="chart" style="--chart-size:${settings.fontSize - 2}px"></div>
+      </div>
+    </div>
+    ${project.chart ? '' : `<p class="muted small">New here? <button class="link" id="use-sample">Load an example chart</button> to see how it works.</p>`}`;
+
+  const src = $('#chart-src');
+  const preview = $('#chart-preview');
+  src.value = project.chart;
+  const draw = () => {
+    $('#preview-key').textContent = project.key;
+    preview.innerHTML = chartHTML(src.value, { key: project.key, spelling: settings.spelling });
+  };
+  draw();
+
+  let raf;
+  src.addEventListener('input', () => {
+    project.chart = src.value;
+    scheduleSave();
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(draw);
+  });
+  body.addEventListener('keychange', draw);
+
+  // Tab key inserts spaces instead of leaving the editor.
+  src.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      src.setRangeText('  ', src.selectionStart, src.selectionEnd, 'end');
+      src.dispatchEvent(new Event('input'));
+    }
+  });
+
+  body.addEventListener('click', (e) => {
+    const sec = e.target.closest('[data-section]')?.dataset.section;
+    if (sec) {
+      const before = src.value.slice(0, src.selectionStart);
+      const prefix = before && !before.endsWith('\n\n') ? (before.endsWith('\n') ? '\n' : '\n\n') : '';
+      src.setRangeText(`${prefix}# ${sec}\n`, src.selectionStart, src.selectionEnd, 'end');
+      src.focus();
+      src.dispatchEvent(new Event('input'));
+      return;
+    }
+    const shift = e.target.closest('[data-shift]')?.dataset.shift;
+    if (shift) {
+      const steps = Number(shift);
+      const newKey = transposeKey(project.key, steps);
+      const useFlats = settings.spelling === 'flats' || (settings.spelling === 'auto' && keyUsesFlats(newKey));
+      src.value = transposeSource(src.value, steps, useFlats);
+      project.key = newKey;
+      const keySel = $('#p-key');
+      if (![...keySel.options].some((o) => o.value === newKey)) keySel.add(new Option(newKey));
+      keySel.value = newKey;
+      src.dispatchEvent(new Event('input'));
+      toast(`Chart moved to ${newKey}`);
+      return;
+    }
+    if (e.target.closest('#toggle-help')) $('#format-help').hidden = !$('#format-help').hidden;
+    if (e.target.closest('#toggle-preview')) body.querySelector('.editor-split').classList.toggle('show-preview');
+    if (e.target.closest('#use-sample')) {
+      src.value = SAMPLE_CHART;
+      e.target.closest('p').remove();
+      src.dispatchEvent(new Event('input'));
+    }
+  });
+
+  return () => cancelAnimationFrame(raf);
+}
+
+// ---------------------------------------------------------------- tab: lyrics & notes
+
+function renderLyrics({ project, scheduleSave, body }) {
+  body.innerHTML = `
+    <div class="two-col">
+      <label class="stack">
+        <span class="label">Lyric drafts</span>
+        <span class="muted small">Scratch pad for lines, rhymes and alternate verses — no chords needed.</span>
+        <textarea id="lyrics" class="writing" placeholder="Write freely…">${esc(project.lyrics)}</textarea>
+      </label>
+      <label class="stack">
+        <span class="label">Notes</span>
+        <span class="muted small">Song story, arrangement ideas, co-writer notes, to-dos.</span>
+        <textarea id="notes" class="writing" placeholder="What's this song about?">${esc(project.notes)}</textarea>
+      </label>
+    </div>
+    <p class="muted small" id="word-count"></p>`;
+  const count = () => {
+    const words = (project.lyrics.match(/\S+/g) || []).length;
+    const lines = project.lyrics.split('\n').filter((l) => l.trim()).length;
+    $('#word-count').textContent = `${words} words · ${lines} lines`;
+  };
+  count();
+  $('#lyrics').addEventListener('input', (e) => {
+    project.lyrics = e.target.value;
+    count();
+    scheduleSave();
+  });
+  $('#notes').addEventListener('input', (e) => {
+    project.notes = e.target.value;
+    scheduleSave();
+  });
+  return null;
+}
+
+// ---------------------------------------------------------------- tab: voice memos
+
+async function renderMemos({ project, body }) {
+  const supported = recordingSupported();
+  body.innerHTML = `
+    <div class="recorder card" id="recorder">
+      <div class="rec-visual">
+        <div class="rec-flame" id="rec-flame" aria-hidden="true">${icon('flame')}</div>
+      </div>
+      <div class="rec-info">
+        <div class="rec-time"><span id="rec-time">0:00</span><span class="muted"> / ${fmtTime(MAX_SECONDS)}</span></div>
+        <div class="rec-progress" aria-hidden="true"><div id="rec-bar"></div></div>
+        <p class="muted small" id="rec-hint">${supported ? 'Voice memos can be up to 5 minutes long.' : 'Recording is not supported in this browser. You can still upload audio files in the Files tab.'}</p>
+      </div>
+      <div class="rec-controls">
+        <button class="btn btn-record" id="rec-start" ${supported ? '' : 'disabled'}>${icon('mic')} Record</button>
+        <button class="btn" id="rec-pause" hidden>${icon('pause')} Pause</button>
+        <button class="btn btn-primary" id="rec-stop" hidden>${icon('stop')} Stop & save</button>
+        <button class="btn btn-ghost" id="rec-cancel" hidden>Discard</button>
+      </div>
+    </div>
+    <h3 class="list-title">Memos</h3>
+    <ul id="memo-list" class="media-list"></ul>`;
+
+  const list = $('#memo-list');
+  const drawList = async () => {
+    releaseUrls();
+    const memos = (await db.listMedia(project.id)).filter((m) => m.kind === 'memo');
+    if (!memos.length) {
+      list.innerHTML = `<li class="empty-row muted">No memos yet. Hum the melody before it slips away.</li>`;
+      return;
+    }
+    list.innerHTML = memos
+      .map(
+        (m) => `
+      <li class="media-item" data-id="${esc(m.id)}">
+        <div class="media-icon">${icon('audio')}</div>
+        <div class="media-body">
+          <input class="media-name" value="${esc(m.name)}" aria-label="Memo name" data-rename>
+          <div class="muted small">${esc(dateLabel(m.createdAt))} · ${fmtTime(m.duration)} · ${fmtSize(m.size)}</div>
+          <audio controls preload="metadata" src="${blobUrl(m.blob)}"></audio>
+        </div>
+        <div class="media-actions">
+          <button class="btn btn-sm btn-icon" data-dl aria-label="Download memo">${icon('download')}</button>
+          <button class="btn btn-sm btn-icon danger" data-del aria-label="Delete memo">${icon('trash')}</button>
+        </div>
+      </li>`,
+      )
+      .join('');
+  };
+  await drawList();
+  bindMediaList(list, project, drawList);
+
+  let session = null;
+  const ui = {
+    start: $('#rec-start'), pause: $('#rec-pause'), stop: $('#rec-stop'), cancel: $('#rec-cancel'),
+    time: $('#rec-time'), bar: $('#rec-bar'), flame: $('#rec-flame'), hint: $('#rec-hint'), box: $('#recorder'),
+  };
+  const setRecordingUI = (on) => {
+    ui.start.hidden = on;
+    ui.pause.hidden = ui.stop.hidden = ui.cancel.hidden = !on;
+    ui.box.classList.toggle('recording', on);
+    if (!on) {
+      ui.time.textContent = '0:00';
+      ui.bar.style.width = '0%';
+      ui.flame.style.setProperty('--level', 0);
+    }
+  };
+
+  const begin = async () => {
+    try {
+      session = await startRecording({
+        onTick: (s) => {
+          ui.time.textContent = fmtTime(s);
+          ui.bar.style.width = `${(s / MAX_SECONDS) * 100}%`;
+          const left = MAX_SECONDS - s;
+          ui.hint.textContent = left <= 30 ? `${Math.ceil(left)} seconds left` : 'Recording… speak, sing or play.';
+        },
+        onLevel: (l) => ui.flame.style.setProperty('--level', l.toFixed(3)),
+        onStop: async ({ blob, duration }) => {
+          session = null;
+          setRecordingUI(false);
+          ui.hint.textContent = 'Voice memos can be up to 5 minutes long.';
+          if (!blob.size) return toast('Nothing was recorded', { error: true });
+          const ext = extensionFor(blob.type);
+          await db.addMedia(project.id, {
+            kind: 'memo',
+            name: `Memo ${dateLabel(Date.now())}`,
+            blob: new File([blob], `memo.${ext}`, { type: blob.type }),
+            duration,
+          });
+          toast(duration >= MAX_SECONDS - 0.5 ? 'Reached 5 minutes — memo saved' : 'Memo saved');
+          drawList();
+        },
+        onError: (err) => {
+          session = null;
+          setRecordingUI(false);
+          toast(`Recording failed: ${err.message || err}`, { error: true });
+        },
+      });
+      setRecordingUI(true);
+    } catch (err) {
+      const denied = err.name === 'NotAllowedError' || err.name === 'SecurityError';
+      toast(denied ? 'Microphone access was blocked. Allow it in your browser settings to record.' : `Couldn't start recording: ${err.message}`, { error: true });
+    }
+  };
+
+  ui.start.onclick = begin;
+  ui.stop.onclick = () => session?.stop();
+  ui.cancel.onclick = () => {
+    session?.cancel();
+    session = null;
+    setRecordingUI(false);
+    toast('Recording discarded');
+  };
+  ui.pause.onclick = () => {
+    if (!session) return;
+    if (session.state === 'recording') {
+      session.pause();
+      ui.pause.innerHTML = `${icon('mic')} Resume`;
+      ui.box.classList.add('paused');
+    } else {
+      session.resume();
+      ui.pause.innerHTML = `${icon('pause')} Pause`;
+      ui.box.classList.remove('paused');
+    }
+  };
+
+  if (supported && sessionStorage.getItem('bonfire.autoRecord') === project.id) {
+    sessionStorage.removeItem('bonfire.autoRecord');
+    begin();
+  }
+
+  // Leaving the tab mid-recording saves what was captured so far.
+  return () =>
+    new Promise((resolve) => {
+      if (!session) return resolve();
+      session.stop();
+      setTimeout(resolve, 300);
+    });
+}
+
+// ---------------------------------------------------------------- tab: files
+
+async function renderFiles({ project, body }) {
+  body.innerHTML = `
+    <label class="dropzone card">
+      <input type="file" id="file-input" multiple hidden>
+      ${icon('upload')}
+      <strong>Drop files here or click to upload</strong>
+      <span class="muted small">Demos, recordings, lyric sheets, ChordPro charts, PDFs, photos of notebook pages…</span>
+    </label>
+    <h3 class="list-title">Files</h3>
+    <ul id="file-list" class="media-list"></ul>`;
+
+  const list = $('#file-list');
+  const drawList = async () => {
+    releaseUrls();
+    const files = (await db.listMedia(project.id)).filter((m) => m.kind === 'file');
+    if (!files.length) {
+      list.innerHTML = `<li class="empty-row muted">No files yet.</li>`;
+      return;
+    }
+    list.innerHTML = files
+      .map((m) => {
+        const url = blobUrl(m.blob);
+        let previewHTML = '';
+        if (m.type.startsWith('audio/')) previewHTML = `<audio controls preload="metadata" src="${url}"></audio>`;
+        else if (m.type.startsWith('video/')) previewHTML = `<video controls preload="metadata" src="${url}" class="media-video"></video>`;
+        else if (m.type.startsWith('image/')) previewHTML = `<a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="${esc(m.name)}" class="media-thumb"></a>`;
+        return `
+        <li class="media-item" data-id="${esc(m.id)}">
+          <div class="media-icon">${icon(fileIcon(m.type, m.name))}</div>
+          <div class="media-body">
+            <input class="media-name" value="${esc(m.name)}" aria-label="File name" data-rename>
+            <div class="muted small">${esc(dateLabel(m.createdAt))} · ${fmtSize(m.size)}</div>
+            ${previewHTML}
+          </div>
+          <div class="media-actions">
+            ${isTextChart(m.name, m.type) ? `<button class="btn btn-sm" data-use-chart>${icon('music')} Use as chart</button>` : ''}
+            ${m.type === 'application/pdf' ? `<a class="btn btn-sm" href="${url}" target="_blank" rel="noopener">${icon('eye')} Open</a>` : ''}
+            <button class="btn btn-sm btn-icon" data-dl aria-label="Download file">${icon('download')}</button>
+            <button class="btn btn-sm btn-icon danger" data-del aria-label="Delete file">${icon('trash')}</button>
+          </div>
+        </li>`;
+      })
+      .join('');
+  };
+  await drawList();
+  bindMediaList(list, project, drawList);
+
+  const input = $('#file-input');
+  input.onchange = async () => {
+    if (!input.files.length) return;
+    await uploadFiles(project.id, [...input.files]);
+    input.value = '';
+    Object.assign(project, await db.getProject(project.id));
+    drawList();
+  };
+  bindDropZone($('.dropzone', body), async (files) => {
+    await uploadFiles(project.id, files);
+    Object.assign(project, await db.getProject(project.id));
+    drawList();
+  });
+
+  list.addEventListener('click', async (e) => {
+    if (!e.target.closest('[data-use-chart]')) return;
+    const id = e.target.closest('[data-id]').dataset.id;
+    const rec = (await db.listMedia(project.id)).find((m) => m.id === id);
+    if (project.chart.trim() && !confirm('Replace the current chord chart with this file?')) return;
+    project.chart = await rec.blob.text();
+    const meta = parseChart(project.chart).meta;
+    if (meta.key) project.key = meta.key;
+    await db.saveProject(project);
+    toast('Chart updated');
+    location.hash = `#/p/${project.id}/chart`;
+  });
+  return null;
+}
+
+function bindMediaList(list, project, redraw) {
+  list.addEventListener('click', async (e) => {
+    const item = e.target.closest('[data-id]');
+    if (!item) return;
+    const id = item.dataset.id;
+    if (e.target.closest('[data-del]')) {
+      const name = $('[data-rename]', item).value;
+      if (!confirm(`Delete “${name}”?`)) return;
+      await db.deleteMedia(id);
+      toast('Deleted');
+      redraw();
+    } else if (e.target.closest('[data-dl]')) {
+      const rec = (await db.listMedia(project.id)).find((m) => m.id === id);
+      let name = rec.name;
+      if (!/\.[a-z0-9]{2,5}$/i.test(name)) name += '.' + extensionFor(rec.type);
+      download(rec.blob, `${safeName(project.title)} - ${name}`);
+    }
+  });
+  list.addEventListener('change', async (e) => {
+    if (!e.target.matches('[data-rename]')) return;
+    const id = e.target.closest('[data-id]').dataset.id;
+    await db.updateMedia(id, { name: e.target.value.trim() || 'Untitled' });
+    toast('Renamed');
+  });
+}
+
+// ---------------------------------------------------------------- chart viewer (performance mode)
+
+function renderChartView(project) {
+  document.title = `${project.title} (chart) · Bonfire Songwriters`;
+  const stateKey = `bonfire.transpose.${project.id}`;
+  const state = Object.assign(
+    { steps: 0, lyricsOnly: false, columns: false },
+    JSON.parse(sessionStorage.getItem(stateKey) || '{}'),
+  );
+  const keyOptions = KEYS.map((k) => (/m$/.test(project.key) ? k + 'm' : k));
+
+  view.innerHTML = `
+    <div class="viewer-bar">
+      <a class="back" href="#/p/${esc(project.id)}/chart">${icon('back')} Edit</a>
+      <div class="viewer-controls">
+        <div class="transpose" role="group" aria-label="Transpose">
+          <button class="btn btn-icon" data-step="-1" aria-label="Transpose down a half step">−</button>
+          <label class="key-pick"><span class="muted small">Key</span>
+            <select id="to-key" aria-label="Transpose to key">${keyOptions.map((k) => `<option>${k}</option>`).join('')}</select>
+          </label>
+          <button class="btn btn-icon" data-step="1" aria-label="Transpose up a half step">+</button>
+        </div>
+        <button class="btn btn-sm" id="reset-key" hidden>Original (${esc(project.key)})</button>
+        <div class="btn-group">
+          <select id="spelling" class="btn btn-sm" aria-label="Accidentals">
+            <option value="auto">♯/♭ auto</option><option value="sharps">Sharps ♯</option><option value="flats">Flats ♭</option>
+          </select>
+          <button class="btn btn-sm" id="nashville" aria-pressed="${settings.nashville}">1-4-5</button>
+          <button class="btn btn-sm" id="lyrics-only" aria-pressed="${state.lyricsOnly}">Lyrics only</button>
+          <button class="btn btn-sm only-wide" id="columns" aria-pressed="${state.columns}">2 columns</button>
+        </div>
+        <div class="btn-group" aria-label="Text size">
+          <button class="btn btn-sm btn-icon" data-size="-1" aria-label="Smaller text">A−</button>
+          <button class="btn btn-sm btn-icon" data-size="1" aria-label="Larger text">A+</button>
+        </div>
+        <button class="btn btn-sm" id="save-key" hidden>${icon('check')} Save in this key</button>
+        <button class="btn btn-sm btn-icon" id="print" aria-label="Print chart">${icon('print')}</button>
+      </div>
+    </div>
+    <article class="chart-sheet">
+      <header class="sheet-head">
+        <h1>${esc(project.title)}</h1>
+        ${project.artist ? `<p class="muted">${esc(project.artist)}</p>` : ''}
+        <p class="sheet-meta" id="sheet-meta"></p>
+      </header>
+      <div id="chart" class="chart"></div>
+    </article>`;
+
+  $('#spelling').value = settings.spelling;
+  const draw = () => {
+    sessionStorage.setItem(stateKey, JSON.stringify(state));
+    const target = transposeKey(project.key, state.steps);
+    $('#to-key').value = keyOptions.find((k) => semitonesBetween(k, target) === 0) || keyOptions[0];
+    $('#reset-key').hidden = $('#save-key').hidden = state.steps === 0;
+    const metaBits = [`Key of <strong>${esc(target)}</strong>${state.steps ? ` <span class="muted">(${state.steps > 0 ? '+' : ''}${state.steps})</span>` : ''}`];
+    if (project.capo) metaBits.push(`Capo ${project.capo} — play ${esc(transposeKey(target, -project.capo))} shapes`);
+    if (project.tempo) metaBits.push(`${esc(project.tempo)} BPM`);
+    if (project.timeSignature) metaBits.push(esc(project.timeSignature));
+    $('#sheet-meta').innerHTML = metaBits.join(' · ');
+    const chart = $('#chart');
+    chart.style.setProperty('--chart-size', `${settings.fontSize}px`);
+    chart.classList.toggle('two-col', state.columns);
+    chart.innerHTML = project.chart.trim()
+      ? chartHTML(project.chart, { steps: state.steps, key: project.key, spelling: settings.spelling, nashville: settings.nashville, lyricsOnly: state.lyricsOnly })
+      : `<div class="empty"><p>This song doesn't have a chord chart yet.</p><a class="btn btn-primary" href="#/p/${esc(project.id)}/chart">Write one</a></div>`;
+  };
+  draw();
+
+  const normalize = (n) => ((((n + 6) % 12) + 12) % 12) - 6; // keep within -6..+5
+  view.onclick = async (e) => {
+    const t = e.target.closest('button');
+    if (!t) return;
+    if (t.dataset.step) state.steps = normalize(state.steps + Number(t.dataset.step));
+    else if (t.dataset.size) {
+      settings.fontSize = Math.max(12, Math.min(36, settings.fontSize + Number(t.dataset.size) * 2));
+      saveSettings();
+    } else if (t.id === 'reset-key') state.steps = 0;
+    else if (t.id === 'nashville') {
+      settings.nashville = !settings.nashville;
+      saveSettings();
+      t.setAttribute('aria-pressed', settings.nashville);
+    } else if (t.id === 'lyrics-only') {
+      state.lyricsOnly = !state.lyricsOnly;
+      t.setAttribute('aria-pressed', state.lyricsOnly);
+    } else if (t.id === 'columns') {
+      state.columns = !state.columns;
+      t.setAttribute('aria-pressed', state.columns);
+    } else if (t.id === 'print') return window.print();
+    else if (t.id === 'save-key') {
+      const newKey = transposeKey(project.key, state.steps);
+      if (!confirm(`Rewrite the chart in ${newKey}? (You can always transpose back.)`)) return;
+      const useFlats = settings.spelling === 'flats' || (settings.spelling === 'auto' && keyUsesFlats(newKey));
+      project.chart = transposeSource(project.chart, state.steps, useFlats);
+      project.key = newKey;
+      state.steps = 0;
+      await db.saveProject(project);
+      toast(`Saved in ${newKey}`);
+      $('#reset-key').textContent = `Original (${newKey})`;
+    } else return;
+    draw();
+  };
+  $('#to-key').onchange = (e) => {
+    state.steps = normalize(semitonesBetween(project.key, e.target.value));
+    draw();
+  };
+  $('#spelling').onchange = (e) => {
+    settings.spelling = e.target.value;
+    saveSettings();
+    draw();
+  };
+  const onKey = (e) => {
+    if (e.target.matches('input, textarea, select')) return;
+    if (e.key === 'ArrowUp' || e.key === ']') (state.steps = normalize(state.steps + 1)), draw();
+    if (e.key === 'ArrowDown' || e.key === '[') (state.steps = normalize(state.steps - 1)), draw();
+  };
+  document.addEventListener('keydown', onKey);
+  cleanupView = () => {
+    document.removeEventListener('keydown', onKey);
+    view.onclick = null;
+  };
+}
+
+// ---------------------------------------------------------------- settings dialog
+
+$('#settings-btn').addEventListener('click', async () => {
+  const dlg = $('#settings-dialog');
+  $('#set-theme').value = settings.theme;
+  $('#set-spelling').value = settings.spelling;
+  const info = await db.storageInfo();
+  $('#storage-info').innerHTML = info.usage != null
+    ? `Using <strong>${fmtSize(info.usage)}</strong> of about ${fmtSize(info.quota)} available in this browser. ${info.persisted ? '✅ Storage is protected from automatic cleanup.' : '⚠️ The browser may clear this data if space runs low.'}`
+    : 'Storage details are not available in this browser.';
+  $('#persist-btn').hidden = info.persisted;
+  dlg.showModal();
+});
+$('#set-theme').addEventListener('change', (e) => {
+  settings.theme = e.target.value;
+  saveSettings();
+  applyTheme();
+});
+$('#set-spelling').addEventListener('change', (e) => {
+  settings.spelling = e.target.value;
+  saveSettings();
+});
+$('#persist-btn').addEventListener('click', async () => {
+  const ok = await db.requestPersistence();
+  toast(ok ? 'Storage protected' : 'The browser declined — keep regular backups', { error: !ok });
+  $('#persist-btn').hidden = ok;
+});
+$('#export-all').addEventListener('click', async () => {
+  const ids = (await db.listProjects()).map((p) => p.id);
+  if (!ids.length) return toast('Nothing to back up yet');
+  const data = await db.exportProjects(ids);
+  download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `bonfire-backup-${new Date().toISOString().slice(0, 10)}.json`);
+});
+$('#import-input').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    const n = await db.importBackup(JSON.parse(await file.text()));
+    toast(`Imported ${n} project${n === 1 ? '' : 's'}`);
+    $('#settings-dialog').close();
+    route();
+  } catch (err) {
+    toast(err.message, { error: true });
+  } finally {
+    e.target.value = '';
+  }
+});
+$$('dialog [data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));
+
+// ---------------------------------------------------------------- boot
+
+// Ask once for persistent storage so recordings aren't evicted.
+db.requestPersistence().catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+route();
