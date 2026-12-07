@@ -37,7 +37,7 @@ const when = (ts) =>
   new Date(ts).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 const FIELD_LABELS = { chart: 'Chord chart', lyrics: 'Lyric drafts', notes: 'Notes' };
-const META_LABELS = { title: 'Title', artist: 'Writers', key: 'Key', tempo: 'Tempo', timeSignature: 'Time', capo: 'Capo' };
+const META_LABELS = { title: 'Title', artist: 'Writers', key: 'Key', tempo: 'Tempo', timeSignature: 'Time', capo: 'Capo', copyright: 'Copyright' };
 
 /** Open the history drawer. onRestore(data) is called with the chosen version's data. */
 export async function openHistory(project, { onRestore }) {

@@ -509,3 +509,16 @@ pre.plain { white-space: pre-wrap; font-family: inherit; }
 .check-inline { display: flex; align-items: center; gap: .5rem; margin: -.4rem 0 1rem; font-size: .9rem; }
 @media (max-width: 560px) { .palette-label { min-width: 100%; } }
 @media print { .diagram-pop { display: none; } .chord-diagram .fdot, .chord-diagram .nut { fill: #000; } }
+
+/* ---------- export dialog ---------- */
+.seg-choice { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; margin-bottom: 1rem; }
+.seg-choice label { cursor: pointer; }
+.seg-choice input { position: absolute; opacity: 0; pointer-events: none; }
+.seg-choice span { display: grid; gap: .1rem; padding: .7rem .9rem; border: 2px solid var(--border); border-radius: 12px; }
+.seg-choice small { color: var(--muted); }
+.seg-choice input:checked + span { border-color: var(--ember); background: color-mix(in srgb, var(--ember) 9%, var(--surface)); }
+.seg-choice input:focus-visible + span { outline: 3px solid var(--focus); outline-offset: 2px; }
+.ex-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: .75rem; margin-bottom: 1rem; }
+.ex-grid label { display: flex; flex-direction: column; gap: .3rem; font-size: .85rem; font-weight: 600; }
+.check-inline.disabled { opacity: .45; }
+#export-dialog .check-inline { margin: 0 0 .6rem; }
