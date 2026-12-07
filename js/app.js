@@ -10,6 +10,9 @@ import { resolveAlternates } from './alternates.js';
 import { snapshot, openHistory, saveNamedVersion } from './history-ui.js';
 import { snapshotData } from './versions.js';
 import { openExportDialog } from './export-ui.js';
+import { setlistStripHTML, createSetlist, renderSetlist } from './setlists.js';
+import { renderStage } from './stage.js';
+import { parseLength, formatLength } from './setlist-model.js';
 import { paletteHTML, diagramStripHTML, showDiagramPopover, closePopover, diagramsEnabled, shapeName } from './diagram-ui.js';
 import {
   $, $$, view, esc, fmtTime, fmtSize, timeAgo, dateLabel, toast, download, safeName, blobUrl, releaseUrls,
@@ -48,6 +51,11 @@ async function route() {
   window.scrollTo(0, 0);
   try {
     if (parts[0] === 'c' && parts[1]) return renderCollection(decodeURIComponent(parts[1]));
+    if (parts[0] === 's' && parts[1]) {
+      cleanupView = (await renderSetlist(decodeURIComponent(parts[1]), { pickSongs, renderNotFound })) || null;
+      return;
+    }
+    if (parts[0] === 'stage') return renderStageRoute(parts.slice(1).map(decodeURIComponent));
     if (parts[0] === 'p' && parts[1]) {
       const project = await db.getProject(decodeURIComponent(parts[1]));
       if (!project) return renderNotFound();
@@ -62,6 +70,27 @@ async function route() {
 }
 window.addEventListener('hashchange', route);
 
+async function renderStageRoute([kind, id, arg]) {
+  if (kind === 's') {
+    const set = await db.getSetlist(id);
+    if (!set) return renderNotFound();
+    const projects = Object.fromEntries((await db.listProjects()).map((p) => [p.id, p]));
+    const songs = set.items.filter((it) => projects[it.projectId]).map((item) => ({ project: projects[item.projectId], item }));
+    if (!songs.length) return renderNotFound();
+    cleanupView = renderStage({
+      songs,
+      index: Number(arg) || 0,
+      setName: set.name,
+      exitHash: `#/s/${set.id}`,
+      hashFor: (i) => `#/stage/s/${encodeURIComponent(set.id)}/${i}`,
+    });
+    return;
+  }
+  const project = kind === 'p' && (await db.getProject(id));
+  if (!project) return renderNotFound();
+  cleanupView = renderStage({ songs: [{ project, item: arg ? { key: arg } : null }], exitHash: `#/p/${project.id}/view` });
+}
+
 function renderNotFound() {
   view.innerHTML = `<div class="empty"><div class="empty-art">${icon('ember')}</div><h2>That project burned out</h2><p>We couldn't find it. It may have been deleted.</p><a class="btn btn-primary" href="#/">Back to the fire</a></div>`;
 }
@@ -70,7 +99,7 @@ function renderNotFound() {
 
 async function renderHome() {
   document.title = 'Bonfire Songwriters';
-  const [projects, counts, collections] = await Promise.all([db.listProjects(), db.mediaCounts(), db.listCollections()]);
+  const [projects, counts, collections, setlists] = await Promise.all([db.listProjects(), db.mediaCounts(), db.listCollections(), db.listSetlists()]);
   const filters = Object.assign(
     { query: '', status: 'all', collection: 'all', sort: 'recent' },
     JSON.parse(sessionStorage.getItem('bonfire.homeFilters') || '{}'),
@@ -106,7 +135,8 @@ async function renderHome() {
         }).join('')}
         <button class="collection-chip collection-new" data-action="new-collection">${icon('plus')} New collection</button>
       </div>
-    </section>` : ''}
+    </section>
+    ${setlistStripHTML(setlists, projects)}` : ''}
 
     <section class="recent">
       <div class="section-head">
@@ -191,6 +221,9 @@ async function renderHome() {
       }
       case 'upload':
         openUploadDialog(projects, id);
+        break;
+      case 'new-setlist':
+        await createSetlist();
         break;
       case 'new-collection': {
         const name = prompt('Name your collection (e.g. “EP 2027”, “Christmas set”)');
@@ -558,6 +591,7 @@ async function renderProject(project, tab) {
         <label>Tempo<input id="p-tempo" value="${esc(project.tempo)}" inputmode="numeric" placeholder="BPM" class="w-sm"></label>
         <label>Time<input id="p-time" value="${esc(project.timeSignature)}" placeholder="4/4" class="w-sm"></label>
         <label>Capo<input id="p-capo" type="number" min="0" max="11" value="${esc(project.capo || 0)}" class="w-sm"></label>
+        <label title="Song length, used for setlist running times and stage-mode auto-scroll">Length<input id="p-length" value="${esc(project.length || '')}" placeholder="4:30" class="w-sm" inputmode="numeric"></label>
         <label class="grow">Tags<input id="p-tags" value="${esc((project.tags || []).join(', '))}" placeholder="worship, ballad, co-write"></label>
         <label class="grow">Copyright / CCLI<input id="p-copyright" value="${esc(project.copyright || '')}" placeholder="© 2026 Your Name. CCLI #…"></label>
         <div class="meta-field">
@@ -596,6 +630,17 @@ async function renderProject(project, tab) {
   bind('#p-capo', 'capo', (v) => Math.max(0, Math.min(11, parseInt(v, 10) || 0)));
   bind('#p-tags', 'tags', (v) => v.split(',').map((t) => t.trim()).filter(Boolean));
   bind('#p-copyright', 'copyright');
+  $('#p-length').addEventListener('change', (e) => {
+    const secs = parseLength(e.target.value);
+    if (e.target.value.trim() && secs == null) {
+      toast('Use minutes:seconds, like 4:30', { error: true });
+      e.target.value = project.length || '';
+      return;
+    }
+    project.length = secs == null ? '' : formatLength(secs);
+    e.target.value = project.length;
+    scheduleSave();
+  });
   $('#p-key').addEventListener('change', (e) => {
     project.key = e.target.value;
     scheduleSave();
@@ -1178,6 +1223,7 @@ function renderChartView(project) {
         </div>
         <button class="btn btn-sm" id="save-key" hidden>${icon('check')} Save in this key</button>
         <button class="btn btn-sm" id="export">${icon('download')} PDF / Word</button>
+        <button class="btn btn-sm btn-primary" id="stage" title="Full-screen chart with auto-scroll for playing live">${icon('stage')} Stage</button>
         <button class="btn btn-sm btn-icon" id="print" aria-label="Print chart">${icon('print')}</button>
       </div>
     </div>
@@ -1248,6 +1294,10 @@ function renderChartView(project) {
       t.setAttribute('aria-pressed', state.columns);
     } else if (t.id === 'print') return window.print();
     else if (t.id === 'export') return openExportDialog([project], { steps: state.steps });
+    else if (t.id === 'stage') {
+      location.hash = `#/stage/p/${encodeURIComponent(project.id)}${state.steps ? `/${encodeURIComponent(transposeKey(project.key, state.steps))}` : ''}`;
+      return;
+    }
     else if (t.id === 'save-key') {
       const newKey = transposeKey(project.key, state.steps);
       if (!confirm(`Rewrite the chart in ${newKey}? (You can always transpose back.)`)) return;

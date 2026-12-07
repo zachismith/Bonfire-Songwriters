@@ -1,7 +1,7 @@
 // Version history: snapshot rules and pruning. Pure functions (no storage access).
 
 /** Fields captured in a version. Memos and files are never overwritten, so they're not included. */
-export const SNAPSHOT_FIELDS = ['title', 'artist', 'key', 'tempo', 'timeSignature', 'capo', 'copyright', 'chart', 'lyrics', 'notes', 'alternates'];
+export const SNAPSHOT_FIELDS = ['title', 'artist', 'key', 'tempo', 'timeSignature', 'capo', 'copyright', 'length', 'chart', 'lyrics', 'notes', 'alternates'];
 
 export const AUTO_INTERVAL = 10 * 60 * 1000; // at most one automatic snapshot per 10 minutes
 export const KEEP_RECENT_AUTO = 30;

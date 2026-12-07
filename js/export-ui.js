@@ -12,8 +12,10 @@ const defaultPaper = () => (/^(en-US|en-CA|es-MX|fil|en-PH)/i.test(navigator.lan
  * songs: project objects. options:
  * - steps: transposition already chosen in the viewer (single song)
  * - bookTitle: name used for a songbook (collection name, "Finished songs"…)
+ * - bookSubtitle: cover subtitle (defaults to the song count and today's date)
+ * - stepsFor(song, index): per-song transposition, e.g. setlist key overrides (hides "finished only")
  */
-export function openExportDialog(songs, { steps = 0, bookTitle = '' } = {}) {
+export function openExportDialog(songs, { steps = 0, bookTitle = '', bookSubtitle = '', stepsFor = null } = {}) {
   const dlg = $('#export-dialog');
   const single = songs.length === 1;
   const prefs = Object.assign(
@@ -26,6 +28,7 @@ export function openExportDialog(songs, { steps = 0, bookTitle = '' } = {}) {
   const startKey = single ? transposeKey(song.key, steps) : '';
   const isFinished = (p) => p.status === 'done' || p.status === 'released';
   const finishedCount = songs.filter(isFinished).length;
+  const showFinished = !single && !stepsFor;
 
   $('#export-title', dlg).textContent = single ? `Export “${song.title}”` : `Export ${songs.length} songs`;
   $('#export-body', dlg).innerHTML = `
@@ -57,7 +60,7 @@ export function openExportDialog(songs, { steps = 0, bookTitle = '' } = {}) {
     <label class="check-inline ex-pdf-only" ${settings.instrument === 'off' ? 'hidden' : ''}><input type="checkbox" id="ex-diagrams" ${prefs.diagrams ? 'checked' : ''}> Include guitar chord diagrams</label>
     ${single ? '' : `
       <label class="check-inline"><input type="checkbox" id="ex-cover" ${prefs.cover ? 'checked' : ''}> Start with a cover page and contents</label>
-      <label class="check-inline"><input type="checkbox" id="ex-finished" ${prefs.finishedOnly ? 'checked' : ''} ${finishedCount ? '' : 'disabled'}> Only finished songs (✅ Done &amp; 🚀 Released) <span class="muted">— ${finishedCount} of ${songs.length}</span></label>`}
+      ${showFinished ? `<label class="check-inline"><input type="checkbox" id="ex-finished" ${prefs.finishedOnly ? 'checked' : ''} ${finishedCount ? '' : 'disabled'}> Only finished songs (✅ Done &amp; 🚀 Released) <span class="muted">— ${finishedCount} of ${songs.length}</span></label>` : ''}`}
     ${single && !song.copyright ? `<p class="muted small">Tip: add a copyright or CCLI line on the song page and it will be printed at the bottom.</p>` : ''}`;
 
   $('#ex-content', dlg).value = prefs.content;
@@ -84,16 +87,16 @@ export function openExportDialog(songs, { steps = 0, bookTitle = '' } = {}) {
       paper: $('#ex-paper', dlg).value,
       diagrams: $('#ex-diagrams', dlg).checked,
       cover: single ? false : $('#ex-cover', dlg).checked,
-      finishedOnly: single ? false : $('#ex-finished', dlg).checked,
+      finishedOnly: showFinished ? $('#ex-finished', dlg).checked : false,
     };
-    settings.exportPrefs = { ...prefs, ...opts, cover: single ? prefs.cover : opts.cover, finishedOnly: single ? prefs.finishedOnly : opts.finishedOnly };
+    settings.exportPrefs = { ...prefs, ...opts, cover: single ? prefs.cover : opts.cover, finishedOnly: showFinished ? opts.finishedOnly : prefs.finishedOnly };
     saveSettings();
 
     const chosen = opts.finishedOnly ? songs.filter(isFinished) : songs;
     if (!chosen.length) return toast('No songs to export', { error: true });
-    const models = chosen.map((p) =>
+    const models = chosen.map((p, i) =>
       buildSongModel(p, {
-        steps: single ? semitonesBetween(p.key, $('#ex-key', dlg).value) : 0,
+        steps: single ? semitonesBetween(p.key, $('#ex-key', dlg).value) : stepsFor ? stepsFor(p, i) : 0,
         spelling: settings.spelling,
         content: opts.content,
         diagrams: opts.format === 'pdf' && opts.diagrams && settings.instrument !== 'off',
@@ -101,7 +104,7 @@ export function openExportDialog(songs, { steps = 0, bookTitle = '' } = {}) {
     );
     const name = single ? safeName(song.title) + (models[0].key !== song.key ? `-${models[0].key}` : '') : safeName(bookTitle || 'Songbook');
     const cover = !single && opts.cover
-      ? { title: bookTitle || 'Songbook', subtitle: `${chosen.length} song${chosen.length === 1 ? '' : 's'} · ${new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}` }
+      ? { title: bookTitle || 'Songbook', subtitle: bookSubtitle || `${chosen.length} song${chosen.length === 1 ? '' : 's'} · ${new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}` }
       : null;
     go.disabled = true;
     go.textContent = 'Preparing…';
