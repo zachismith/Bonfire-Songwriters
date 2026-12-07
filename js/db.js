@@ -70,6 +70,8 @@ export function newProject(fields = {}) {
     timeSignature: '4/4',
     capo: 0,
     copyright: '',
+    length: '',
+    scrollSpeed: 1,
     tags: [],
     chart: '',
     lyrics: '',
@@ -94,6 +96,8 @@ export function withDefaults(p) {
   p.statusHistory ??= [];
   p.collectionIds ??= [];
   p.alternates ??= [];
+  p.length ??= '';
+  p.scrollSpeed ??= 1;
   return p;
 }
 
@@ -121,6 +125,9 @@ export async function deleteProject(id) {
   await tx('media', 'readwrite', (s) => Promise.all(media.map((m) => req2p(s.delete(m.id)))));
   const versions = await tx('versions', 'readonly', (s) => req2p(s.index('projectId').getAllKeys(id)));
   await tx('versions', 'readwrite', (s) => Promise.all(versions.map((k) => req2p(s.delete(k)))));
+  for (const set of await listSetlists()) {
+    if (set.items.some((it) => it.projectId === id)) await saveSetlist({ ...set, items: set.items.filter((it) => it.projectId !== id) });
+  }
   await tx('projects', 'readwrite', (s) => req2p(s.delete(id)));
 }
 
@@ -210,6 +217,21 @@ export async function renameVersion(id, label) {
   await tx('versions', 'readwrite', (s) => req2p(s.put(v)));
 }
 
+// ---------- Setlists ----------
+// { id, name, date: 'YYYY-MM-DD', notes, items: [{ id, projectId, key: string|null, note }], createdAt, updatedAt }
+
+export const listSetlists = () => tx('setlists', 'readonly', (s) => req2p(s.getAll()));
+export const getSetlist = (id) => tx('setlists', 'readonly', (s) => req2p(s.get(id)));
+
+export async function saveSetlist(fields) {
+  const now = Date.now();
+  const set = { id: uid(), name: 'New setlist', date: '', notes: '', items: [], createdAt: now, ...fields, updatedAt: now };
+  await tx('setlists', 'readwrite', (s) => req2p(s.put(set)));
+  return set;
+}
+
+export const deleteSetlist = (id) => tx('setlists', 'readwrite', (s) => req2p(s.delete(id)));
+
 // ---------- Collections ----------
 // { id, name, color, createdAt }. Membership lives on the project (project.collectionIds).
 
@@ -269,7 +291,12 @@ export async function exportProjects(ids) {
   }
   const used = new Set(projects.flatMap(({ project }) => project.collectionIds || []));
   const collections = (await listCollections()).filter((c) => used.has(c.id));
-  return { app: 'bonfire-songwriters', version: 2, exportedAt: new Date().toISOString(), projects, collections };
+  // Setlists come along with the songs they use (songs not in this backup are left out of them).
+  const exported = new Set(ids);
+  const setlists = (await listSetlists())
+    .map((set) => ({ ...set, items: set.items.filter((it) => exported.has(it.projectId)) }))
+    .filter((set) => set.items.length);
+  return { app: 'bonfire-songwriters', version: 3, exportedAt: new Date().toISOString(), projects, collections, setlists };
 }
 
 export async function importBackup(json) {
@@ -284,6 +311,7 @@ export async function importBackup(json) {
     collectionMap[c.id] = match ? match.id : (await saveCollection(c)).id;
   }
   let count = 0;
+  const projectMap = {};
   for (const { project: rawProject, media = [] } of json.projects) {
     const project = withDefaults({ ...rawProject });
     project.collectionIds = project.collectionIds.map((id) => collectionMap[id]).filter(Boolean);
@@ -291,6 +319,7 @@ export async function importBackup(json) {
     // Never overwrite an existing project silently: import as a copy instead.
     const p = existing ? { ...project, id: uid(), title: project.title + ' (imported)' } : project;
     await saveProject(p, { touch: false });
+    projectMap[project.id] = p.id;
     for (const m of media) {
       const blob = await (await fetch(m.data)).blob();
       const { data, ...rest } = m;
@@ -299,6 +328,13 @@ export async function importBackup(json) {
       );
     }
     count++;
+  }
+  // Setlists: skip one that already exists (same id), otherwise add it pointing at the imported songs.
+  const existingSets = new Set((await listSetlists()).map((s) => s.id));
+  for (const set of json.setlists || []) {
+    if (existingSets.has(set.id)) continue;
+    const items = (set.items || []).filter((it) => projectMap[it.projectId]).map((it) => ({ ...it, projectId: projectMap[it.projectId] }));
+    if (items.length) await saveSetlist({ ...set, items, updatedAt: undefined });
   }
   return count;
 }
