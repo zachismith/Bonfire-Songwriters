@@ -68,7 +68,7 @@ export const releaseUrls = () => {
 // Settings persisted in localStorage.
 const SETTINGS_KEY = 'bonfire.settings';
 export const settings = Object.assign(
-  { theme: 'system', spelling: 'auto', fontSize: 18, nashville: false },
+  { theme: 'system', spelling: 'auto', fontSize: 18, nashville: false, instrument: 'guitar', leftHanded: false, showPalette: true, showDiagrams: false },
   JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'),
 );
 export const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));

@@ -9,6 +9,7 @@ import { mountAlternates } from './alternates-ui.js';
 import { resolveAlternates } from './alternates.js';
 import { snapshot, openHistory, saveNamedVersion } from './history-ui.js';
 import { snapshotData } from './versions.js';
+import { paletteHTML, diagramStripHTML, showDiagramPopover, closePopover, diagramsEnabled, shapeName } from './diagram-ui.js';
 import {
   $, $$, view, esc, fmtTime, fmtSize, timeAgo, dateLabel, toast, download, safeName, blobUrl, releaseUrls,
   settings, saveSettings, icon,
@@ -687,9 +688,11 @@ function renderChartEditor({ project, scheduleSave, body }) {
         <button class="btn btn-sm btn-icon" data-shift="1" aria-label="Transpose up a half step">+</button>
       </div>
       <button class="btn btn-sm" id="add-alt" title="Write another version of the line your cursor is on">⇄ Add alternate</button>
+      <button class="btn btn-sm btn-ghost" id="toggle-palette" aria-pressed="${settings.showPalette}">${icon('music')} Chord palette</button>
       <button class="btn btn-sm btn-ghost" id="toggle-help">${icon('help')} Format help</button>
       <button class="btn btn-sm btn-ghost only-mobile" id="toggle-preview">${icon('eye')} Preview</button>
     </div>
+    <div id="chord-palette" class="chord-palette" ${settings.showPalette ? '' : 'hidden'}></div>
     <div id="format-help" class="format-help" hidden>
       <p><strong>Write chords in brackets right before the syllable:</strong> <code>[G]Amazing [C]grace</code></p>
       <p><strong>Start a section</strong> with <code># Verse 1</code>, <code>[Chorus]</code>, <code>Bridge:</code> or ChordPro <code>{soc}</code> / <code>{c: Chorus}</code>.</p>
@@ -722,8 +725,15 @@ function renderChartEditor({ project, scheduleSave, body }) {
       redraw();
     },
   });
+  let paletteSig = '';
   const draw = () => {
     $('#preview-key').textContent = project.key;
+    // Redraw the palette only when the key or the set of chords changes (keeps hover stable while typing).
+    const sig = project.key + '|' + (src.value.match(/\[[^\]]*\]/g) || []).join('');
+    if (sig !== paletteSig) {
+      paletteSig = sig;
+      $('#chord-palette').innerHTML = paletteHTML(project.key, src.value);
+    }
     const byLine = alts.refresh();
     const altLines = new Map([...byLine].map(([line, alt]) => [line, alt.options.length]));
     preview.innerHTML = chartHTML(src.value, { key: project.key, spelling: settings.spelling, altLines });
@@ -739,6 +749,14 @@ function renderChartEditor({ project, scheduleSave, body }) {
     const b = e.target.closest('[data-alt-line]');
     if (b) alts.openForLine(Number(b.dataset.altLine));
   });
+  // Hovering a palette chip shows its diagram (keeps the textarea's cursor where it is).
+  const palette = $('#chord-palette');
+  palette.addEventListener('mousedown', (e) => e.target.closest('[data-insert]') && e.preventDefault());
+  palette.addEventListener('pointerover', (e) => {
+    const chip = e.target.closest('[data-diagram]');
+    if (chip && e.pointerType === 'mouse') showDiagramPopover(chip, chip.dataset.diagram);
+  });
+  palette.addEventListener('pointerleave', () => closePopover());
   body.addEventListener('keychange', draw);
 
   // Tab key inserts spaces instead of leaving the editor.
@@ -780,6 +798,21 @@ function renderChartEditor({ project, scheduleSave, body }) {
       toast(`Chart moved to ${newKey}`);
       return;
     }
+    const insert = e.target.closest('[data-insert]')?.dataset.insert;
+    if (insert) {
+      closePopover();
+      src.focus();
+      src.setRangeText(`[${insert}]`, src.selectionStart, src.selectionEnd, 'end');
+      src.dispatchEvent(new Event('input'));
+      return;
+    }
+    if (e.target.closest('#toggle-palette')) {
+      settings.showPalette = !settings.showPalette;
+      saveSettings();
+      $('#chord-palette').hidden = !settings.showPalette;
+      e.target.closest('#toggle-palette').setAttribute('aria-pressed', settings.showPalette);
+      return;
+    }
     if (e.target.closest('#add-alt')) return alts.addAtCursor();
     if (e.target.closest('#toggle-help')) $('#format-help').hidden = !$('#format-help').hidden;
     if (e.target.closest('#toggle-preview')) body.querySelector('.editor-split').classList.toggle('show-preview');
@@ -790,7 +823,10 @@ function renderChartEditor({ project, scheduleSave, body }) {
     }
   });
 
-  return () => cancelAnimationFrame(raf);
+  return () => {
+    cancelAnimationFrame(raf);
+    closePopover();
+  };
 }
 
 // ---------------------------------------------------------------- tab: lyrics & notes
@@ -1112,6 +1148,7 @@ function renderChartView(project) {
           </select>
           <button class="btn btn-sm" id="nashville" aria-pressed="${settings.nashville}">1-4-5</button>
           <button class="btn btn-sm" id="lyrics-only" aria-pressed="${state.lyricsOnly}">Lyrics only</button>
+          ${diagramsEnabled() ? `<button class="btn btn-sm" id="diagrams" aria-pressed="${settings.showDiagrams}">Diagrams</button>` : ''}
           <button class="btn btn-sm only-wide" id="columns" aria-pressed="${state.columns}">2 columns</button>
         </div>
         <div class="btn-group" aria-label="Text size">
@@ -1128,6 +1165,7 @@ function renderChartView(project) {
         ${project.artist ? `<p class="muted">${esc(project.artist)}</p>` : ''}
         <p class="sheet-meta" id="sheet-meta"></p>
       </header>
+      <div id="diagram-strip"></div>
       <div id="chart" class="chart"></div>
     </article>`;
 
@@ -1148,14 +1186,30 @@ function renderChartView(project) {
     chart.innerHTML = project.chart.trim()
       ? chartHTML(project.chart, { steps: state.steps, key: project.key, spelling: settings.spelling, nashville: settings.nashville, lyricsOnly: state.lyricsOnly })
       : `<div class="empty"><p>This song doesn't have a chord chart yet.</p><a class="btn btn-primary" href="#/p/${esc(project.id)}/chart">Write one</a></div>`;
+    chart.classList.toggle('chords-clickable', diagramsEnabled() && !state.lyricsOnly);
+    const useFlats = settings.spelling === 'flats' || (settings.spelling === 'auto' && keyUsesFlats(target));
+    $('#diagram-strip').innerHTML = settings.showDiagrams && !state.lyricsOnly
+      ? diagramStripHTML(transposeSource(project.chart, state.steps, useFlats), { capo: project.capo, key: target })
+      : '';
   };
   draw();
 
   const normalize = (n) => ((((n + 6) % 12) + 12) % 12) - 6; // keep within -6..+5
   view.onclick = async (e) => {
+    // Tap a chord in the chart to see how to play it.
+    const chordEl = e.target.closest('#chart .chord[data-chord]');
+    if (chordEl && diagramsEnabled()) {
+      const target = transposeKey(project.key, state.steps);
+      const chord = shapeName(chordEl.dataset.chord, project.capo, target);
+      return showDiagramPopover(chordEl, chord, { note: project.capo ? `Capo ${project.capo} shape for ${chordEl.dataset.chord}` : '' });
+    }
     const t = e.target.closest('button');
     if (!t) return;
-    if (t.dataset.step) state.steps = normalize(state.steps + Number(t.dataset.step));
+    if (t.id === 'diagrams') {
+      settings.showDiagrams = !settings.showDiagrams;
+      saveSettings();
+      t.setAttribute('aria-pressed', settings.showDiagrams);
+    } else if (t.dataset.step) state.steps = normalize(state.steps + Number(t.dataset.step));
     else if (t.dataset.size) {
       settings.fontSize = Math.max(12, Math.min(36, settings.fontSize + Number(t.dataset.size) * 2));
       saveSettings();
@@ -1207,6 +1261,7 @@ function renderChartView(project) {
   cleanupView = () => {
     document.removeEventListener('keydown', onKey);
     view.onclick = null;
+    closePopover();
   };
 }
 
@@ -1216,6 +1271,8 @@ $('#settings-btn').addEventListener('click', async () => {
   const dlg = $('#settings-dialog');
   $('#set-theme').value = settings.theme;
   $('#set-spelling').value = settings.spelling;
+  $('#set-instrument').value = settings.instrument;
+  $('#set-lefty').checked = settings.leftHanded;
   const info = await db.storageInfo();
   $('#storage-info').innerHTML = info.usage != null
     ? `Using <strong>${fmtSize(info.usage)}</strong> of about ${fmtSize(info.quota)} available in this browser. ${info.persisted ? '✅ Storage is protected from automatic cleanup.' : '⚠️ The browser may clear this data if space runs low.'}`
@@ -1231,6 +1288,16 @@ $('#set-theme').addEventListener('change', (e) => {
 $('#set-spelling').addEventListener('change', (e) => {
   settings.spelling = e.target.value;
   saveSettings();
+});
+$('#set-instrument').addEventListener('change', (e) => {
+  settings.instrument = e.target.value;
+  saveSettings();
+  route();
+});
+$('#set-lefty').addEventListener('change', (e) => {
+  settings.leftHanded = e.target.checked;
+  saveSettings();
+  route();
 });
 $('#persist-btn').addEventListener('click', async () => {
   const ok = await db.requestPersistence();
