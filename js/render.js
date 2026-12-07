@@ -47,7 +47,7 @@ export function chartHTML(source, { steps = 0, key, spelling = 'auto', nashville
             return `<div class="chart-line has-chords${onlyChords ? ' chords-only' : ''}">${l.segments
               .map(
                 (sg) =>
-                  `<span class="seg"><span class="chord">${sg.chord ? esc(chordLabel(sg.chord)) : ''}</span><span class="lyric">${esc(sg.text) || '&nbsp;'}</span></span>`,
+                  `<span class="seg"><span class="chord"${sg.chord ? ` data-chord="${esc(sg.chord)}"` : ''}>${sg.chord ? esc(chordLabel(sg.chord)) : ''}</span><span class="lyric">${esc(sg.text) || '&nbsp;'}</span></span>`,
               )
               .join('')}${badge}</div>`;
           })
