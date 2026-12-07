@@ -9,6 +9,7 @@ import { mountAlternates } from './alternates-ui.js';
 import { resolveAlternates } from './alternates.js';
 import { snapshot, openHistory, saveNamedVersion } from './history-ui.js';
 import { snapshotData } from './versions.js';
+import { openExportDialog } from './export-ui.js';
 import { paletteHTML, diagramStripHTML, showDiagramPopover, closePopover, diagramsEnabled, shapeName } from './diagram-ui.js';
 import {
   $, $$, view, esc, fmtTime, fmtSize, timeAgo, dateLabel, toast, download, safeName, blobUrl, releaseUrls,
@@ -123,6 +124,7 @@ async function renderHome() {
             <option value="all">All collections</option>
             ${collections.map((c) => `<option value="${esc(c.id)}" ${filters.collection === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
           </select>` : ''}
+          <button class="btn btn-sm" data-action="export-list" title="Export the songs shown below as one PDF or Word file">${icon('download')} Export</button>
           <select id="f-sort" aria-label="Sort songs">
             ${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${filters.sort === k ? 'selected' : ''}>${v.label}</option>`).join('')}
           </select>
@@ -197,6 +199,15 @@ async function renderHome() {
         location.hash = `#/c/${c.id}`;
         break;
       }
+      case 'export-list': {
+        const list = filterProjects(projects, filters, collections);
+        if (!list.length) return toast('No songs match these filters', { error: true });
+        const st = filters.status !== 'all' ? statusInfo(filters.status).label : '';
+        const col = collections.find((c) => c.id === filters.collection)?.name || '';
+        const bookTitle = [col, st ? `${st} songs` : ''].filter(Boolean).join(' · ') || 'My songs';
+        openExportDialog(list, { bookTitle });
+        break;
+      }
       case 'clear-filters':
         Object.assign(filters, { query: '', status: 'all', collection: 'all' });
         if ($('#search')) $('#search').value = '';
@@ -267,6 +278,7 @@ async function renderCollection(id) {
             <details class="menu">
               <summary class="btn btn-icon" aria-label="More actions">${icon('more')}</summary>
               <div class="menu-list">
+                <button data-act="songbook">${icon('music')} Export songbook (PDF / Word)…</button>
                 <button data-act="export">${icon('download')} Export collection backup</button>
                 <button data-act="delete" class="danger">${icon('trash')} Delete collection</button>
               </div>
@@ -323,6 +335,10 @@ async function renderCollection(id) {
         }
       }
       draw();
+    } else if (act === 'songbook') {
+      const songs = all.filter((p) => p.collectionIds.includes(id));
+      if (!songs.length) return toast('This collection is empty');
+      openExportDialog(songs, { bookTitle: collection.name });
     } else if (act === 'export') {
       const ids = all.filter((p) => p.collectionIds.includes(id)).map((p) => p.id);
       if (!ids.length) return toast('This collection is empty');
@@ -527,6 +543,7 @@ async function renderProject(project, tab) {
               <button data-act="history">${icon('clock')} Version history</button>
               <button data-act="save-version">${icon('check')} Save version…</button>
               <button data-act="export">${icon('download')} Export project backup</button>
+              <button data-act="export-doc">${icon('download')} Export chart (PDF / Word)…</button>
               <button data-act="export-chart">${icon('file')} Download chart (.chordpro)</button>
               <button data-act="duplicate">${icon('copy')} Duplicate</button>
               <button data-act="delete" class="danger">${icon('trash')} Delete project</button>
@@ -542,6 +559,7 @@ async function renderProject(project, tab) {
         <label>Time<input id="p-time" value="${esc(project.timeSignature)}" placeholder="4/4" class="w-sm"></label>
         <label>Capo<input id="p-capo" type="number" min="0" max="11" value="${esc(project.capo || 0)}" class="w-sm"></label>
         <label class="grow">Tags<input id="p-tags" value="${esc((project.tags || []).join(', '))}" placeholder="worship, ballad, co-write"></label>
+        <label class="grow">Copyright / CCLI<input id="p-copyright" value="${esc(project.copyright || '')}" placeholder="© 2026 Your Name. CCLI #…"></label>
         <div class="meta-field">
           <span class="meta-label">Collections</span>
           <details class="menu col-menu">
@@ -577,6 +595,7 @@ async function renderProject(project, tab) {
   bind('#p-time', 'timeSignature');
   bind('#p-capo', 'capo', (v) => Math.max(0, Math.min(11, parseInt(v, 10) || 0)));
   bind('#p-tags', 'tags', (v) => v.split(',').map((t) => t.trim()).filter(Boolean));
+  bind('#p-copyright', 'copyright');
   $('#p-key').addEventListener('change', (e) => {
     project.key = e.target.value;
     scheduleSave();
@@ -637,6 +656,8 @@ async function renderProject(project, tab) {
       });
     } else if (act === 'save-version') {
       await saveNamedVersion(project);
+    } else if (act === 'export-doc') {
+      openExportDialog([project]);
     } else if (act === 'export') {
       const data = await db.exportProjects([project.id]);
       download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `${safeName(project.title)}.bonfire.json`);
@@ -1156,6 +1177,7 @@ function renderChartView(project) {
           <button class="btn btn-sm btn-icon" data-size="1" aria-label="Larger text">A+</button>
         </div>
         <button class="btn btn-sm" id="save-key" hidden>${icon('check')} Save in this key</button>
+        <button class="btn btn-sm" id="export">${icon('download')} PDF / Word</button>
         <button class="btn btn-sm btn-icon" id="print" aria-label="Print chart">${icon('print')}</button>
       </div>
     </div>
@@ -1225,6 +1247,7 @@ function renderChartView(project) {
       state.columns = !state.columns;
       t.setAttribute('aria-pressed', state.columns);
     } else if (t.id === 'print') return window.print();
+    else if (t.id === 'export') return openExportDialog([project], { steps: state.steps });
     else if (t.id === 'save-key') {
       const newKey = transposeKey(project.key, state.steps);
       if (!confirm(`Rewrite the chart in ${newKey}? (You can always transpose back.)`)) return;

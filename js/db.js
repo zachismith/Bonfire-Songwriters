@@ -69,6 +69,7 @@ export function newProject(fields = {}) {
     tempo: '',
     timeSignature: '4/4',
     capo: 0,
+    copyright: '',
     tags: [],
     chart: '',
     lyrics: '',
