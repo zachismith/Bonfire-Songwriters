@@ -4,6 +4,11 @@ import {
 } from './chords.js';
 import { startRecording, recordingSupported, MAX_SECONDS, extensionFor } from './recorder.js';
 import { STATUSES, SORTS, statusInfo, finishedInMonth, filterProjects } from './status.js';
+import { chartHTML, SAMPLE_CHART } from './render.js';
+import { mountAlternates } from './alternates-ui.js';
+import { resolveAlternates } from './alternates.js';
+import { snapshot, openHistory, saveNamedVersion } from './history-ui.js';
+import { snapshotData } from './versions.js';
 import {
   $, $$, view, esc, fmtTime, fmtSize, timeAgo, dateLabel, toast, download, safeName, blobUrl, releaseUrls,
   settings, saveSettings, icon,
@@ -467,6 +472,10 @@ async function renderProject(project, tab) {
 
   let saveTimer;
   let dirty = false;
+  // Version history: the song as it was when opened is saved as a version on the first edit,
+  // and the current state at most every 10 minutes while editing.
+  const baseline = snapshotData(project);
+  let baselineSaved = false;
   const statusEl = () => $('#save-status');
   const save = async () => {
     clearTimeout(saveTimer);
@@ -475,8 +484,16 @@ async function renderProject(project, tab) {
     await db.saveProject(project);
     const s = statusEl();
     if (s) s.textContent = 'Saved';
+    snapshot(project.id, snapshotData(project), { respectInterval: true }).catch(console.error);
   };
   const scheduleSave = () => {
+    if (!baselineSaved) {
+      baselineSaved = true;
+      // Skip brand-new empty songs; rate-limit so switching tabs doesn't pile up versions.
+      if ((baseline.chart || baseline.lyrics || baseline.notes || '').trim()) {
+        snapshot(project.id, baseline, { respectInterval: true }).catch(console.error);
+      }
+    }
     dirty = true;
     const s = statusEl();
     if (s) s.textContent = 'Saving…';
@@ -506,6 +523,8 @@ async function renderProject(project, tab) {
           <details class="menu">
             <summary class="btn btn-icon" aria-label="More actions">${icon('more')}</summary>
             <div class="menu-list">
+              <button data-act="history">${icon('clock')} Version history</button>
+              <button data-act="save-version">${icon('check')} Save version…</button>
               <button data-act="export">${icon('download')} Export project backup</button>
               <button data-act="export-chart">${icon('file')} Download chart (.chordpro)</button>
               <button data-act="duplicate">${icon('copy')} Duplicate</button>
@@ -606,12 +625,29 @@ async function renderProject(project, tab) {
     if (!act) return;
     e.target.closest('details').open = false;
     await save();
-    if (act === 'export') {
+    if (act === 'history') {
+      await openHistory(project, {
+        onRestore: async (data) => {
+          Object.assign(project, data, { alternates: data.alternates || [] });
+          dirty = true;
+          await save();
+          route();
+        },
+      });
+    } else if (act === 'save-version') {
+      await saveNamedVersion(project);
+    } else if (act === 'export') {
       const data = await db.exportProjects([project.id]);
       download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `${safeName(project.title)}.bonfire.json`);
     } else if (act === 'export-chart') {
       const head = `{title: ${project.title}}\n${project.artist ? `{artist: ${project.artist}}\n` : ''}{key: ${project.key}}\n`;
-      const body = /\{\s*title\s*:/i.test(project.chart) ? project.chart : head + '\n' + project.chart;
+      // Alternate lines are kept as ChordPro comments under their line.
+      const { byLine } = resolveAlternates(project.chart, project.alternates, 'chart');
+      const chart = project.chart
+        .split('\n')
+        .flatMap((l, i) => [l, ...(byLine.get(i)?.options || []).map((o) => `{comment: Alt: ${o}}`)])
+        .join('\n');
+      const body = /\{\s*title\s*:/i.test(chart) ? chart : head + '\n' + chart;
       download(new Blob([body], { type: 'text/plain' }), `${safeName(project.title)}.chordpro`);
     } else if (act === 'duplicate') {
       const copy = db.newProject({ ...project, id: undefined, createdAt: undefined, title: project.title + ' (copy)' });
@@ -637,54 +673,6 @@ async function renderProject(project, tab) {
   else if (tab === 'files') tabCleanup = await renderFiles(ctx);
 }
 
-// ---------------------------------------------------------------- chart rendering
-
-const SAMPLE_CHART = `# Verse 1
-[G]Embers in the [D/F#]dark, a [Em]spark between us
-[C]Singing till the [G]morning [D]light
-
-# Chorus
-[C]Gather round the [G]fire
-[D]Lift your voices [Em]higher
-[C]Every song a [G]prayer we [D]bring`;
-
-function chartHTML(source, { steps = 0, key, spelling = 'auto', nashville = false, lyricsOnly = false } = {}) {
-  const targetKey = transposeKey(key, steps);
-  const useFlats = spelling === 'flats' || (spelling === 'auto' && keyUsesFlats(targetKey));
-  const transposed = transposeSource(source, steps, useFlats);
-  const { sections } = parseChart(transposed);
-  if (!sections.length) return '<p class="muted chart-empty">Nothing here yet — start typing in the editor.</p>';
-
-  const chordLabel = (c) => (nashville ? toNashville(c, targetKey) : c);
-  return sections
-    .map(
-      (s) => `
-      <section class="chart-section">
-        ${s.name ? `<h4 class="section-name">${esc(s.name)}</h4>` : ''}
-        ${s.lines
-          .map((l) => {
-            if (l.type === 'blank') return '<div class="chart-blank"></div>';
-            if (l.type === 'comment') return `<div class="chart-comment">${esc(l.text)}</div>`;
-            const hasChords = !lyricsOnly && l.segments.some((sg) => sg.chord);
-            if (!hasChords) {
-              const text = l.segments.map((sg) => sg.text).join('');
-              if (lyricsOnly && !text.trim()) return '';
-              return `<div class="chart-line">${esc(text)}</div>`;
-            }
-            const onlyChords = l.segments.every((sg) => !sg.text.trim());
-            return `<div class="chart-line has-chords${onlyChords ? ' chords-only' : ''}">${l.segments
-              .map(
-                (sg) =>
-                  `<span class="seg"><span class="chord">${sg.chord ? esc(chordLabel(sg.chord)) : ''}</span><span class="lyric">${esc(sg.text) || '&nbsp;'}</span></span>`,
-              )
-              .join('')}</div>`;
-          })
-          .join('')}
-      </section>`,
-    )
-    .join('');
-}
-
 // ---------------------------------------------------------------- tab: chart editor
 
 function renderChartEditor({ project, scheduleSave, body }) {
@@ -698,6 +686,7 @@ function renderChartEditor({ project, scheduleSave, body }) {
         <button class="btn btn-sm btn-icon" data-shift="-1" aria-label="Transpose down a half step">−</button>
         <button class="btn btn-sm btn-icon" data-shift="1" aria-label="Transpose up a half step">+</button>
       </div>
+      <button class="btn btn-sm" id="add-alt" title="Write another version of the line your cursor is on">⇄ Add alternate</button>
       <button class="btn btn-sm btn-ghost" id="toggle-help">${icon('help')} Format help</button>
       <button class="btn btn-sm btn-ghost only-mobile" id="toggle-preview">${icon('eye')} Preview</button>
     </div>
@@ -706,6 +695,7 @@ function renderChartEditor({ project, scheduleSave, body }) {
       <p><strong>Start a section</strong> with <code># Verse 1</code>, <code>[Chorus]</code>, <code>Bridge:</code> or ChordPro <code>{soc}</code> / <code>{c: Chorus}</code>.</p>
       <p><strong>Pasting a chart with chords on their own line above the lyrics?</strong> That works too — it's converted automatically.</p>
       <p>ChordPro tags like <code>{title: }</code>, <code>{key: }</code> and <code>{comment: }</code> are supported.</p>
+      <p><strong>Not sure about a line?</strong> Put your cursor on it and tap <em>⇄ Add alternate</em> to keep other options without cluttering the chart.</p>
     </div>
     <div class="editor-split">
       <textarea id="chart-src" class="chart-src" spellcheck="false" aria-label="Chord chart source" placeholder="${esc(SAMPLE_CHART)}"></textarea>
@@ -714,23 +704,40 @@ function renderChartEditor({ project, scheduleSave, body }) {
         <div id="chart-preview" class="chart" style="--chart-size:${settings.fontSize - 2}px"></div>
       </div>
     </div>
+    <div id="chart-alts"></div>
     ${project.chart ? '' : `<p class="muted small">New here? <button class="link" id="use-sample">Load an example chart</button> to see how it works.</p>`}`;
 
   const src = $('#chart-src');
   const preview = $('#chart-preview');
   src.value = project.chart;
+  let raf;
+  const redraw = () => {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(draw);
+  };
+  const alts = mountAlternates({
+    textarea: src, project, field: 'chart', panel: $('#chart-alts'),
+    onChange: () => {
+      scheduleSave();
+      redraw();
+    },
+  });
   const draw = () => {
     $('#preview-key').textContent = project.key;
-    preview.innerHTML = chartHTML(src.value, { key: project.key, spelling: settings.spelling });
+    const byLine = alts.refresh();
+    const altLines = new Map([...byLine].map(([line, alt]) => [line, alt.options.length]));
+    preview.innerHTML = chartHTML(src.value, { key: project.key, spelling: settings.spelling, altLines });
   };
   draw();
 
-  let raf;
   src.addEventListener('input', () => {
     project.chart = src.value;
     scheduleSave();
-    cancelAnimationFrame(raf);
-    raf = requestAnimationFrame(draw);
+    redraw();
+  });
+  preview.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-alt-line]');
+    if (b) alts.openForLine(Number(b.dataset.altLine));
   });
   body.addEventListener('keychange', draw);
 
@@ -755,10 +762,16 @@ function renderChartEditor({ project, scheduleSave, body }) {
     }
     const shift = e.target.closest('[data-shift]')?.dataset.shift;
     if (shift) {
+      snapshot(project.id, snapshotData(project), { label: 'Before transposing', respectInterval: true }).catch(console.error);
       const steps = Number(shift);
       const newKey = transposeKey(project.key, steps);
       const useFlats = settings.spelling === 'flats' || (settings.spelling === 'auto' && keyUsesFlats(newKey));
       src.value = transposeSource(src.value, steps, useFlats);
+      // Alternates move with the chart.
+      for (const a of project.alternates.filter((x) => x.field === 'chart')) {
+        a.line = transposeSource(a.line, steps, useFlats);
+        a.options = a.options.map((o) => transposeSource(o, steps, useFlats));
+      }
       project.key = newKey;
       const keySel = $('#p-key');
       if (![...keySel.options].some((o) => o.value === newKey)) keySel.add(new Option(newKey));
@@ -767,6 +780,7 @@ function renderChartEditor({ project, scheduleSave, body }) {
       toast(`Chart moved to ${newKey}`);
       return;
     }
+    if (e.target.closest('#add-alt')) return alts.addAtCursor();
     if (e.target.closest('#toggle-help')) $('#format-help').hidden = !$('#format-help').hidden;
     if (e.target.closest('#toggle-preview')) body.querySelector('.editor-split').classList.toggle('show-preview');
     if (e.target.closest('#use-sample')) {
@@ -784,11 +798,12 @@ function renderChartEditor({ project, scheduleSave, body }) {
 function renderLyrics({ project, scheduleSave, body }) {
   body.innerHTML = `
     <div class="two-col">
-      <label class="stack">
-        <span class="label">Lyric drafts</span>
+      <div class="stack">
+        <span class="label-row"><label class="label" for="lyrics">Lyric drafts</label><button type="button" class="btn btn-sm" id="add-lyric-alt">⇄ Add alternate</button></span>
         <span class="muted small">Scratch pad for lines, rhymes and alternate verses — no chords needed.</span>
         <textarea id="lyrics" class="writing" placeholder="Write freely…">${esc(project.lyrics)}</textarea>
-      </label>
+        <div id="lyric-alts"></div>
+      </div>
       <label class="stack">
         <span class="label">Notes</span>
         <span class="muted small">Song story, arrangement ideas, co-writer notes, to-dos.</span>
@@ -802,10 +817,17 @@ function renderLyrics({ project, scheduleSave, body }) {
     $('#word-count').textContent = `${words} words · ${lines} lines`;
   };
   count();
+  const alts = mountAlternates({ textarea: $('#lyrics'), project, field: 'lyrics', panel: $('#lyric-alts'), onChange: scheduleSave });
+  alts.refresh();
+  $('#add-lyric-alt').addEventListener('click', (e) => {
+    e.preventDefault();
+    alts.addAtCursor();
+  });
   $('#lyrics').addEventListener('input', (e) => {
     project.lyrics = e.target.value;
     count();
     scheduleSave();
+    alts.refresh();
   });
   $('#notes').addEventListener('input', (e) => {
     project.notes = e.target.value;
@@ -1023,7 +1045,8 @@ async function renderFiles({ project, body }) {
     if (!e.target.closest('[data-use-chart]')) return;
     const id = e.target.closest('[data-id]').dataset.id;
     const rec = (await db.listMedia(project.id)).find((m) => m.id === id);
-    if (project.chart.trim() && !confirm('Replace the current chord chart with this file?')) return;
+    if (project.chart.trim() && !confirm('Replace the current chord chart with this file? The current chart is saved in version history.')) return;
+    await snapshot(project.id, snapshotData(project), { label: `Before using “${rec.name}” as the chart` });
     project.chart = await rec.blob.text();
     const meta = parseChart(project.chart).meta;
     if (meta.key) project.key = meta.key;
@@ -1152,7 +1175,12 @@ function renderChartView(project) {
       const newKey = transposeKey(project.key, state.steps);
       if (!confirm(`Rewrite the chart in ${newKey}? (You can always transpose back.)`)) return;
       const useFlats = settings.spelling === 'flats' || (settings.spelling === 'auto' && keyUsesFlats(newKey));
+      await snapshot(project.id, snapshotData(project), { label: `Before moving to ${newKey}` });
       project.chart = transposeSource(project.chart, state.steps, useFlats);
+      for (const a of project.alternates.filter((x) => x.field === 'chart')) {
+        a.line = transposeSource(a.line, state.steps, useFlats);
+        a.options = a.options.map((o) => transposeSource(o, state.steps, useFlats));
+      }
       project.key = newKey;
       state.steps = 0;
       await db.saveProject(project);

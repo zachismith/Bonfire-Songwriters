@@ -132,7 +132,7 @@ const SECTION_NAMES = {
  * Parse chart text into { meta, sections }.
  * Supports ChordPro ({title:}, {key:}, {c:}, {soc}, [G]inline chords),
  * "# Section" / "[Verse 1]" headings, and chords-over-lyrics plain text.
- * Each section: { name, lines: [ { type: 'lyric', segments: [{chord, text}] } | { type: 'comment', text } | { type: 'blank' } ] }
+ * Each section: { name, lines: [ { type: 'lyric', segments: [{chord, text}], sourceLines: [lineNo] } | { type: 'comment', text } | { type: 'blank' } ] }
  */
 export function parseChart(source) {
   const meta = {};
@@ -192,16 +192,19 @@ export function parseChart(source) {
     }
 
     let text = line;
+    // Source line numbers this rendered line came from (two when a chord line merges into a lyric line).
+    const sourceLines = [i];
     if (isChordLine(line)) {
       const next = raw[i + 1];
       if (next !== undefined && next.trim() && !isChordLine(next) && !DIRECTIVE_RE.test(next.trim())) {
         text = mergeChordLine(line, next);
         i++;
+        sourceLines.push(i);
       } else {
         text = line.trim().split(/\s+/).map((c) => (isChord(c) ? `[${c}]` : c)).join(' ');
       }
     }
-    current.lines.push({ type: 'lyric', segments: splitInline(text) });
+    current.lines.push({ type: 'lyric', segments: splitInline(text), sourceLines });
   }
   push();
 
