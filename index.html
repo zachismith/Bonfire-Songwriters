@@ -98,6 +98,18 @@
     </form>
   </dialog>
 
+  <dialog id="pick-dialog" class="dialog">
+    <form method="dialog">
+      <h2>Choose songs</h2>
+      <input type="search" id="pick-search" class="full" placeholder="Search songs…" aria-label="Search songs">
+      <ul id="pick-list" class="pick-list"></ul>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="button" class="btn btn-primary" id="pick-done">Done</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="settings-dialog" class="dialog">
     <form method="dialog">
       <h2>Settings</h2>

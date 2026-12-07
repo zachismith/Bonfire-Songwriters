@@ -3,82 +3,13 @@ import {
   KEYS, parseChart, transposeSource, transposeKey, keyUsesFlats, toNashville, semitonesBetween,
 } from './chords.js';
 import { startRecording, recordingSupported, MAX_SECONDS, extensionFor } from './recorder.js';
+import { STATUSES, SORTS, statusInfo, finishedInMonth, filterProjects } from './status.js';
+import {
+  $, $$, view, esc, fmtTime, fmtSize, timeAgo, dateLabel, toast, download, safeName, blobUrl, releaseUrls,
+  settings, saveSettings, icon,
+} from './ui.js';
 
-// ---------------------------------------------------------------- helpers
-
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-const view = $('#view');
-
-const esc = (s) =>
-  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-
-const fmtTime = (secs) => {
-  const s = Math.max(0, Math.floor(secs || 0));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-};
-
-const fmtSize = (bytes) => {
-  if (bytes == null) return '';
-  const u = ['B', 'KB', 'MB', 'GB'];
-  let i = 0;
-  let n = bytes;
-  while (n >= 1024 && i < u.length - 1) (n /= 1024), i++;
-  return `${n.toFixed(n < 10 && i ? 1 : 0)} ${u[i]}`;
-};
-
-const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
-function timeAgo(ts) {
-  const diff = (ts - Date.now()) / 1000;
-  const units = [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]];
-  for (const [unit, secs] of units) if (Math.abs(diff) >= secs) return rtf.format(Math.round(diff / secs), unit);
-  return 'just now';
-}
-
-const dateLabel = (ts) =>
-  new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-
-function toast(message, { error = false } = {}) {
-  const el = document.createElement('div');
-  el.className = 'toast' + (error ? ' toast-error' : '');
-  el.setAttribute('role', 'status');
-  el.textContent = message;
-  $('#toasts').append(el);
-  setTimeout(() => el.classList.add('toast-out'), 2800);
-  setTimeout(() => el.remove(), 3300);
-}
-
-function download(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = Object.assign(document.createElement('a'), { href: url, download: filename });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-const safeName = (s) => String(s || 'untitled').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'untitled';
-
-// Object URLs created for the current view; revoked on navigation.
-let objectUrls = [];
-const blobUrl = (blob) => {
-  const u = URL.createObjectURL(blob);
-  objectUrls.push(u);
-  return u;
-};
-const releaseUrls = () => {
-  objectUrls.forEach((u) => URL.revokeObjectURL(u));
-  objectUrls = [];
-};
-
-// ---------------------------------------------------------------- settings & theme
-
-const SETTINGS_KEY = 'bonfire.settings';
-const settings = Object.assign(
-  { theme: 'system', spelling: 'auto', fontSize: 18, nashville: false },
-  JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'),
-);
-const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+// ---------------------------------------------------------------- theme
 
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
 function applyTheme() {
@@ -97,10 +28,6 @@ $('#theme-toggle').addEventListener('click', () => {
 });
 applyTheme();
 
-// ---------------------------------------------------------------- icons
-
-const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
-
 // ---------------------------------------------------------------- routing
 
 let cleanupView = null;
@@ -113,6 +40,7 @@ async function route() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   window.scrollTo(0, 0);
   try {
+    if (parts[0] === 'c' && parts[1]) return renderCollection(decodeURIComponent(parts[1]));
     if (parts[0] === 'p' && parts[1]) {
       const project = await db.getProject(decodeURIComponent(parts[1]));
       if (!project) return renderNotFound();
@@ -135,7 +63,14 @@ function renderNotFound() {
 
 async function renderHome() {
   document.title = 'Bonfire Songwriters';
-  const [projects, counts] = await Promise.all([db.listProjects(), db.mediaCounts()]);
+  const [projects, counts, collections] = await Promise.all([db.listProjects(), db.mediaCounts(), db.listCollections()]);
+  const filters = Object.assign(
+    { query: '', status: 'all', collection: 'all', sort: 'recent' },
+    JSON.parse(sessionStorage.getItem('bonfire.homeFilters') || '{}'),
+  );
+  if (filters.collection !== 'all' && !collections.some((c) => c.id === filters.collection)) filters.collection = 'all';
+  const finished = finishedInMonth(projects);
+  const statusCount = (id) => projects.filter((p) => p.status === id).length;
 
   view.innerHTML = `
     <section class="hero">
@@ -151,22 +86,49 @@ async function renderHome() {
       </div>
     </section>
 
+    ${projects.length ? `
+    <section class="collections-strip" aria-label="Collections">
+      <div class="section-head">
+        <h2>Collections</h2>
+        ${finished.length ? `<span class="streak" title="Songs marked Done or Released this month">🔥 ${finished.length} song${finished.length === 1 ? '' : 's'} finished this month</span>` : ''}
+      </div>
+      <div class="collection-row">
+        ${collections.map((c) => {
+          const n = projects.filter((p) => p.collectionIds.includes(c.id)).length;
+          return `<a class="collection-chip" href="#/c/${esc(c.id)}" style="--c:${esc(c.color)}"><span class="dot"></span>${esc(c.name)}<span class="muted">${n}</span></a>`;
+        }).join('')}
+        <button class="collection-chip collection-new" data-action="new-collection">${icon('plus')} New collection</button>
+      </div>
+    </section>` : ''}
+
     <section class="recent">
       <div class="section-head">
-        <h2>Recent projects</h2>
-        ${projects.length ? `<label class="search">${icon('search')}<input type="search" id="search" placeholder="Search songs, keys, tags, lyrics…" aria-label="Search projects"></label>` : ''}
+        <h2>Your songs</h2>
+        ${projects.length ? `<label class="search">${icon('search')}<input type="search" id="search" placeholder="Search songs, keys, tags, lyrics…" aria-label="Search projects" value="${esc(filters.query)}"></label>` : ''}
       </div>
+      ${projects.length ? `
+      <div class="filter-bar">
+        <div class="status-filters" role="group" aria-label="Filter by status">
+          <button class="chip" data-status="all" aria-pressed="${filters.status === 'all'}">All <span>${projects.length}</span></button>
+          ${STATUSES.map((st) => `<button class="chip status-${st.id}" data-status="${st.id}" aria-pressed="${filters.status === st.id}">${st.emoji} ${st.label} <span>${statusCount(st.id)}</span></button>`).join('')}
+        </div>
+        <div class="filter-selects">
+          ${collections.length ? `<select id="f-collection" aria-label="Filter by collection">
+            <option value="all">All collections</option>
+            ${collections.map((c) => `<option value="${esc(c.id)}" ${filters.collection === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+          </select>` : ''}
+          <select id="f-sort" aria-label="Sort songs">
+            ${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${filters.sort === k ? 'selected' : ''}>${v.label}</option>`).join('')}
+          </select>
+        </div>
+      </div>` : ''}
       <div id="project-grid" class="project-grid"></div>
     </section>`;
 
   const grid = $('#project-grid');
-  const draw = (q = '') => {
-    const needle = q.trim().toLowerCase();
-    const list = needle
-      ? projects.filter((p) =>
-          [p.title, p.artist, p.key, (p.tags || []).join(' '), p.chart, p.lyrics].join(' ').toLowerCase().includes(needle),
-        )
-      : projects;
+  const draw = () => {
+    sessionStorage.setItem('bonfire.homeFilters', JSON.stringify(filters));
+    $$('[data-status]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.status === filters.status));
     if (!projects.length) {
       grid.innerHTML = `
         <div class="empty empty-wide">
@@ -176,16 +138,33 @@ async function renderHome() {
         </div>`;
       return;
     }
+    const list = filterProjects(projects, filters, collections);
     if (!list.length) {
-      grid.innerHTML = `<p class="muted">No projects match “${esc(q)}”.</p>`;
+      grid.innerHTML = `<p class="muted">No songs match these filters. <button class="link" data-action="clear-filters">Clear filters</button></p>`;
       return;
     }
-    grid.innerHTML = list.map((p) => projectCard(p, counts[p.id])).join('');
+    grid.innerHTML = list.map((p) => projectCard(p, counts[p.id], collections)).join('');
   };
   draw();
-  $('#search')?.addEventListener('input', (e) => draw(e.target.value));
+  $('#search')?.addEventListener('input', (e) => {
+    filters.query = e.target.value;
+    draw();
+  });
+  $('#f-collection')?.addEventListener('change', (e) => {
+    filters.collection = e.target.value;
+    draw();
+  });
+  $('#f-sort')?.addEventListener('change', (e) => {
+    filters.sort = e.target.value;
+    draw();
+  });
 
   view.onclick = async (e) => {
+    const statusBtn = e.target.closest('[data-status]');
+    if (statusBtn) {
+      filters.status = statusBtn.dataset.status;
+      return draw();
+    }
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const id = btn.dataset.id;
@@ -205,15 +184,34 @@ async function renderHome() {
       case 'upload':
         openUploadDialog(projects, id);
         break;
+      case 'new-collection': {
+        const name = prompt('Name your collection (e.g. “EP 2027”, “Christmas set”)');
+        if (!name?.trim()) return;
+        const c = await db.saveCollection({ name: name.trim() });
+        location.hash = `#/c/${c.id}`;
+        break;
+      }
+      case 'clear-filters':
+        Object.assign(filters, { query: '', status: 'all', collection: 'all' });
+        if ($('#search')) $('#search').value = '';
+        if ($('#f-collection')) $('#f-collection').value = 'all';
+        draw();
+        break;
     }
   };
 }
 
-function projectCard(p, c = {}) {
+const statusPill = (id) => {
+  const st = statusInfo(id);
+  return `<span class="status-pill status-${st.id}">${st.emoji} ${st.label}</span>`;
+};
+
+function projectCard(p, c = {}, collections = []) {
   const preview = (p.lyrics || p.chart || '')
     .split('\n')
     .map((l) => l.replace(/\[[^\]]*\]|\{[^}]*\}/g, '').trim())
     .find((l) => l && !/^#/.test(l));
+  const cols = collections.filter((col) => (p.collectionIds || []).includes(col.id));
   return `
     <article class="card project-card">
       <a class="card-main" href="#/p/${esc(p.id)}/chart" aria-label="Continue editing ${esc(p.title)}">
@@ -221,12 +219,16 @@ function projectCard(p, c = {}) {
           <h3>${esc(p.title || 'Untitled Song')}</h3>
           ${p.key ? `<span class="key-badge" title="Key">${esc(p.key)}</span>` : ''}
         </div>
-        ${p.artist ? `<p class="muted small">${esc(p.artist)}</p>` : ''}
+        <div class="card-sub">
+          ${statusPill(p.status)}
+          ${p.artist ? `<span class="muted small">${esc(p.artist)}</span>` : ''}
+        </div>
         <p class="preview">${preview ? esc(preview) : '<span class="muted">No lyrics yet</span>'}</p>
         <div class="card-meta">
           <span title="Last edited">${icon('clock')} ${esc(timeAgo(p.updatedAt))}</span>
           ${c.memo ? `<span>${icon('mic')} ${c.memo}</span>` : ''}
           ${c.file ? `<span>${icon('file')} ${c.file}</span>` : ''}
+          ${cols.map((col) => `<span class="tag col-tag" style="--c:${esc(col.color)}"><span class="dot"></span>${esc(col.name)}</span>`).join('')}
           ${(p.tags || []).slice(0, 3).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
         </div>
       </a>
@@ -236,6 +238,127 @@ function projectCard(p, c = {}) {
         <button class="btn btn-sm" data-action="upload" data-id="${esc(p.id)}">${icon('upload')} Upload</button>
       </div>
     </article>`;
+}
+
+// ---------------------------------------------------------------- collection page
+
+async function renderCollection(id) {
+  const collection = await db.getCollection(id);
+  if (!collection) return renderNotFound();
+  const [all, counts, collections] = await Promise.all([db.listProjects(), db.mediaCounts(), db.listCollections()]);
+  document.title = `${collection.name} · Bonfire Songwriters`;
+
+  const draw = () => {
+    const songs = all.filter((p) => p.collectionIds.includes(id));
+    view.innerHTML = `
+      <div class="project-head">
+        <a class="back" href="#/">${icon('back')} All songs</a>
+        <div class="title-row">
+          <span class="collection-swatch" style="--c:${esc(collection.color)}"></span>
+          <input id="c-name" class="title-input" value="${esc(collection.name)}" aria-label="Collection name">
+          <div class="title-actions">
+            <button class="btn btn-primary" data-act="add">${icon('plus')} Add songs</button>
+            <details class="menu">
+              <summary class="btn btn-icon" aria-label="More actions">${icon('more')}</summary>
+              <div class="menu-list">
+                <button data-act="export">${icon('download')} Export collection backup</button>
+                <button data-act="delete" class="danger">${icon('trash')} Delete collection</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="swatches" role="group" aria-label="Collection color">
+          ${db.COLLECTION_COLORS.map((c) => `<button class="swatch" style="--c:${c}" data-color="${c}" aria-pressed="${c === collection.color}" aria-label="Color ${c}"></button>`).join('')}
+        </div>
+        <p class="muted">${songs.length} song${songs.length === 1 ? '' : 's'} · ${STATUSES.map((st) => {
+          const n = songs.filter((p) => p.status === st.id).length;
+          return n ? `${st.emoji} ${n} ${st.label.toLowerCase()}` : '';
+        }).filter(Boolean).join(' · ')}</p>
+      </div>
+      <div class="project-grid">
+        ${songs.length
+          ? songs.map((p) => projectCard(p, counts[p.id], collections)).join('')
+          : `<div class="empty empty-wide"><div class="empty-art">${icon('music')}</div><h3>No songs in this collection yet</h3><button class="btn btn-primary" data-act="add">Add songs</button></div>`}
+      </div>`;
+
+    $('#c-name').addEventListener('change', async (e) => {
+      collection.name = e.target.value.trim() || 'Untitled collection';
+      await db.saveCollection(collection);
+      document.title = `${collection.name} · Bonfire Songwriters`;
+      toast('Renamed');
+    });
+  };
+  draw();
+
+  view.onclick = async (e) => {
+    const sw = e.target.closest('[data-color]');
+    if (sw) {
+      collection.color = sw.dataset.color;
+      await db.saveCollection(collection);
+      $$('.swatch').forEach((b) => b.setAttribute('aria-pressed', b === sw));
+      $('.collection-swatch').style.setProperty('--c', collection.color);
+      return;
+    }
+    if (e.target.closest('[data-action="upload"]')) {
+      return openUploadDialog(all, e.target.closest('[data-action]').dataset.id);
+    }
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+    e.target.closest('details')?.removeAttribute('open');
+    if (act === 'add') {
+      const chosen = await pickSongs(all, all.filter((p) => p.collectionIds.includes(id)).map((p) => p.id), `Songs in “${collection.name}”`);
+      if (!chosen) return;
+      for (const p of all) {
+        const has = p.collectionIds.includes(id);
+        const want = chosen.includes(p.id);
+        if (has !== want) {
+          p.collectionIds = want ? [...p.collectionIds, id] : p.collectionIds.filter((c) => c !== id);
+          await db.saveProject(p, { touch: false });
+        }
+      }
+      draw();
+    } else if (act === 'export') {
+      const ids = all.filter((p) => p.collectionIds.includes(id)).map((p) => p.id);
+      if (!ids.length) return toast('This collection is empty');
+      const data = await db.exportProjects(ids);
+      download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `${safeName(collection.name)}.bonfire.json`);
+    } else if (act === 'delete') {
+      if (!confirm(`Delete the collection “${collection.name}”? The songs themselves are kept.`)) return;
+      await db.deleteCollection(id);
+      toast('Collection deleted');
+      location.hash = '#/';
+    }
+  };
+}
+
+/** Checklist dialog of songs. Resolves to the selected ids, or null if cancelled. */
+function pickSongs(projects, selectedIds, title) {
+  return new Promise((resolve) => {
+    const dlg = $('#pick-dialog');
+    $('h2', dlg).textContent = title;
+    const list = $('#pick-list', dlg);
+    const selected = new Set(selectedIds);
+    const draw = (q = '') => {
+      const needle = q.trim().toLowerCase();
+      list.innerHTML = projects
+        .filter((p) => !needle || `${p.title} ${p.artist}`.toLowerCase().includes(needle))
+        .map((p) => `<li><label><input type="checkbox" value="${esc(p.id)}" ${selected.has(p.id) ? 'checked' : ''}>
+          <span class="pick-title">${esc(p.title)}</span>${statusPill(p.status)}<span class="muted small">${esc(p.key || '')}</span></label></li>`)
+        .join('') || '<li class="muted">No songs match.</li>';
+    };
+    const search = $('#pick-search', dlg);
+    search.value = '';
+    search.oninput = () => draw(search.value);
+    list.onchange = (e) => (e.target.checked ? selected.add(e.target.value) : selected.delete(e.target.value));
+    draw();
+    let result = null;
+    $('#pick-done', dlg).onclick = () => {
+      result = [...selected];
+      dlg.close();
+    };
+    dlg.onclose = () => resolve(result);
+    dlg.showModal();
+  });
 }
 
 // ---------------------------------------------------------------- upload dialog (home)
@@ -340,6 +463,7 @@ const TABS = [
 async function renderProject(project, tab) {
   if (!TABS.some(([t]) => t === tab)) tab = 'chart';
   document.title = `${project.title} · Bonfire Songwriters`;
+  let collections = await db.listCollections();
 
   let saveTimer;
   let dirty = false;
@@ -373,7 +497,7 @@ async function renderProject(project, tab) {
 
   view.innerHTML = `
     <div class="project-head">
-      <a class="back" href="#/">${icon('back')} All projects</a>
+      <a class="back" href="#/">${icon('back')} All songs</a>
       <div class="title-row">
         <input id="p-title" class="title-input" value="${esc(project.title)}" aria-label="Song title" placeholder="Song title">
         <div class="title-actions">
@@ -391,12 +515,20 @@ async function renderProject(project, tab) {
         </div>
       </div>
       <div class="meta-row">
+        <label>Status<select id="p-status" class="status-select status-${esc(project.status)}">${STATUSES.map((st) => `<option value="${st.id}" ${st.id === project.status ? 'selected' : ''}>${st.emoji} ${st.label}</option>`).join('')}</select></label>
         <label>Writers / artist<input id="p-artist" value="${esc(project.artist)}" placeholder="Who wrote it?"></label>
         <label>Key<select id="p-key">${KEYS.flatMap((k) => [k, k + 'm']).map((k) => `<option ${k === project.key ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
         <label>Tempo<input id="p-tempo" value="${esc(project.tempo)}" inputmode="numeric" placeholder="BPM" class="w-sm"></label>
         <label>Time<input id="p-time" value="${esc(project.timeSignature)}" placeholder="4/4" class="w-sm"></label>
         <label>Capo<input id="p-capo" type="number" min="0" max="11" value="${esc(project.capo || 0)}" class="w-sm"></label>
         <label class="grow">Tags<input id="p-tags" value="${esc((project.tags || []).join(', '))}" placeholder="worship, ballad, co-write"></label>
+        <div class="meta-field">
+          <span class="meta-label">Collections</span>
+          <details class="menu col-menu">
+            <summary class="btn" id="col-summary"></summary>
+            <div class="menu-list col-list"></div>
+          </details>
+        </div>
       </div>
       <nav class="tabs" role="tablist">
         ${TABS.map(([t, label, ic]) => `<a role="tab" class="tab ${t === tab ? 'active' : ''}" aria-selected="${t === tab}" href="#/p/${esc(project.id)}/${t}">${icon(ic)}<span>${label}</span></a>`).join('')}
@@ -430,8 +562,46 @@ async function renderProject(project, tab) {
     scheduleSave();
     $('#tab-body').dispatchEvent(new CustomEvent('keychange'));
   });
+  $('#p-status').addEventListener('change', (e) => {
+    db.setStatus(project, e.target.value);
+    e.target.className = `status-select status-${project.status}`;
+    scheduleSave();
+    if (project.status === 'done') toast('🔥 Nice — another song finished!');
+  });
 
-  $('.menu-list').addEventListener('click', async (e) => {
+  // Collections dropdown: checkboxes plus an inline "new collection" field.
+  const drawCollections = () => {
+    const mine = collections.filter((c) => project.collectionIds.includes(c.id));
+    $('#col-summary').innerHTML = mine.length
+      ? mine.map((c) => `<span class="col-tag" style="--c:${esc(c.color)}"><span class="dot"></span>${esc(c.name)}</span>`).join('')
+      : `<span class="muted">${icon('plus')} Add to collection</span>`;
+    $('.col-list').innerHTML = `
+      ${collections.map((c) => `<label class="check-row"><input type="checkbox" value="${esc(c.id)}" ${project.collectionIds.includes(c.id) ? 'checked' : ''}><span class="dot" style="--c:${esc(c.color)}"></span>${esc(c.name)}</label>`).join('')}
+      <form class="col-new"><input placeholder="New collection…" aria-label="New collection name"><button class="btn btn-sm">Add</button></form>`;
+  };
+  drawCollections();
+  $('.col-list').addEventListener('change', (e) => {
+    if (e.target.type !== 'checkbox') return;
+    const id = e.target.value;
+    project.collectionIds = e.target.checked ? [...project.collectionIds, id] : project.collectionIds.filter((c) => c !== id);
+    scheduleSave();
+    const open = $('.col-menu').open;
+    drawCollections();
+    $('.col-menu').open = open;
+  });
+  $('.col-list').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('input', e.target).value.trim();
+    if (!name) return;
+    const c = await db.saveCollection({ name });
+    collections = await db.listCollections();
+    project.collectionIds = [...project.collectionIds, c.id];
+    scheduleSave();
+    drawCollections();
+    $('.col-menu').open = true;
+  });
+
+  $('.title-actions .menu-list').addEventListener('click', async (e) => {
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (!act) return;
     e.target.closest('details').open = false;
@@ -1062,6 +1232,11 @@ $('#import-input').addEventListener('change', async (e) => {
 $$('dialog [data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));
 
 // ---------------------------------------------------------------- boot
+
+// Close open dropdown menus when clicking elsewhere.
+document.addEventListener('click', (e) => {
+  $$('details.menu[open]').forEach((d) => !d.contains(e.target) && d.removeAttribute('open'));
+});
 
 // Ask once for persistent storage so recordings aren't evicted.
 db.requestPersistence().catch(() => {});

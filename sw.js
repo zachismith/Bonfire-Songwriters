@@ -1,7 +1,7 @@
 // Offline support: network-first for the app shell so updates show up right away,
 // falling back to the cached copy when offline.
-const CACHE = 'bonfire-v1';
-const SHELL = ['./', 'index.html', 'css/styles.css', 'js/app.js', 'js/db.js', 'js/chords.js', 'js/recorder.js', 'assets/icon.svg', 'manifest.webmanifest'];
+const CACHE = 'bonfire-v2';
+const SHELL = ['./', 'index.html', 'css/styles.css', 'js/app.js', 'js/ui.js', 'js/status.js', 'js/db.js', 'js/chords.js', 'js/recorder.js', 'assets/icon.svg', 'manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
